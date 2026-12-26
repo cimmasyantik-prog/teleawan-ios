@@ -350,6 +350,10 @@ final class Store: ObservableObject {
         jobs.append(UploadJob(id: id, name: nama, size: size, folder: folder,
                               berkasRelatif: relatif, assetID: assetID))
         simpanAntrean()
+        // Thumbnail galeri dibuat sekarang selagi berkasnya ada lokal.
+        if let gambar = Thumbnail.buat(dariBerkas: tujuan, nama: nama) {
+            Thumbnail.simpan(gambar, untuk: id)
+        }
     }
 
     func jalankanAntrean() async {
@@ -419,8 +423,10 @@ final class Store: ObservableObject {
         let urut = job.partsSelesai.sorted { $0.index < $1.index }
         guard !urut.isEmpty else { return }
         if !files.contains(where: { $0.name == job.name && $0.date.timeIntervalSinceNow > -60 && $0.parts.count == urut.count }) {
-            files.insert(StoredFile(name: job.name, size: job.size, folder: job.folder,
-                                    date: Date(), parts: urut, assetID: job.assetID), at: 0)
+            let tersimpan = StoredFile(name: job.name, size: job.size, folder: job.folder,
+                                       date: Date(), parts: urut, assetID: job.assetID)
+            files.insert(tersimpan, at: 0)
+            Thumbnail.pindah(dari: job.id, ke: tersimpan.id)
             simpan()
         }
         jobs[i].progress = 1

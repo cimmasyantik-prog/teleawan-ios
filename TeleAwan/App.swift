@@ -323,6 +323,8 @@ struct FileView: View {
     @State private var cari = ""
     @State private var folderFilter = "Semua"
     @State private var terpilih: StoredFile?
+    @State private var pratinjau: StoredFile?
+    @State private var modeGaleri = true
 
     var tersaring: [StoredFile] {
         store.files.filter { f in
@@ -349,6 +351,12 @@ struct FileView: View {
                         }
                         .padding(.horizontal)
                     }
+                    Picker("Tampilan", selection: $modeGaleri) {
+                        Label("Galeri", systemImage: "square.grid.3x3.fill").tag(true)
+                        Label("Daftar", systemImage: "list.bullet").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
                     if tersaring.isEmpty {
                         Spacer()
                         VStack(spacing: 8) {
@@ -361,6 +369,25 @@ struct FileView: View {
                                 .foregroundStyle(.secondary).font(.subheadline)
                         }
                         Spacer()
+                    } else if modeGaleri {
+                        ScrollView {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                                GridItem(.flexible(), spacing: 10),
+                                                GridItem(.flexible(), spacing: 10)],
+                                      spacing: 10) {
+                                ForEach(tersaring) { file in
+                                    Button { pratinjau = file } label: {
+                                        UbinGaleri(file: file)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Detail file") { terpilih = file }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal)
+                            .padding(.bottom, 12)
+                        }
                     } else {
                         List(tersaring) { file in
                             Button { terpilih = file } label: { baris(file) }
@@ -376,6 +403,9 @@ struct FileView: View {
             .searchable(text: $cari, prompt: "Cari nama file")
             .sheet(item: $terpilih) { file in
                 DetailView(file: file).environmentObject(store)
+            }
+            .fullScreenCover(item: $pratinjau) { file in
+                PratinjauView(file: file).environmentObject(store)
             }
         }
     }
