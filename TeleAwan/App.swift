@@ -1,0 +1,640 @@
+import SwiftUI
+import PhotosUI
+import Photos
+import UniformTypeIdentifiers
+
+@main
+struct TeleAwanApp: App {
+    @StateObject var store = Store()
+    var body: some Scene {
+        WindowGroup {
+            ContentView().environmentObject(store)
+                .preferredColorScheme(.dark)
+        }
+    }
+}
+
+let gradasi = LinearGradient(colors: [Color(red: 0.04, green: 0.09, blue: 0.18),
+                                      Color(red: 0.02, green: 0.25, blue: 0.42)],
+                             startPoint: .top, endPoint: .bottom)
+let biruTele = Color(red: 0.13, green: 0.62, blue: 0.85)
+
+struct ContentView: View {
+    var body: some View {
+        TabView {
+            BerandaView()
+                .tabItem { Label("Beranda", systemImage: "cloud.fill") }
+            FileView()
+                .tabItem { Label("File Saya", systemImage: "folder.fill") }
+            AturView()
+                .tabItem { Label("Atur", systemImage: "gearshape.fill") }
+        }
+        .tint(biruTele)
+    }
+}
+
+// MARK: - Beranda
+
+struct Movie: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let tujuan = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString + "-" + received.file.lastPathComponent)
+            try FileManager.default.copyItem(at: received.file, to: tujuan)
+            return Movie(url: tujuan)
+        }
+    }
+}
+
+struct BerandaView: View {
+    @EnvironmentObject var store: Store
+    @State private var pilihFoto: [PhotosPickerItem] = []
+    @State private var tampilPicker = false
+    @State private var tampilImporter = false
+    @State private var folderTujuan = "Umum"
+    @State private var namaFolderBaru = ""
+    @State private var tampilFolderBaru = false
+    @State private var menyiapkan = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                gradasi.ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 16) {
+                        kartuStatistik
+                        if !store.siap {
+                            kartuBelumSiap
+                        }
+                        kartuUnggah
+                        if !store.jobs.isEmpty { kartuAntrean }
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle("TeleAwan")
+            .toolbarColorScheme(.dark, for: .navigationBar)
+        }
+        .photosPicker(isPresented: $tampilPicker, selection: $pilihFoto,
+                      matching: .any(of: [.images, .videos]))
+        .onChange(of: pilihFoto) { _, items in
+            guard !items.isEmpty else { return }
+            Task { await terimaFoto(items); pilihFoto = [] }
+        }
+        .fileImporter(isPresented: $tampilImporter, allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { hasil in
+            if case .success(let urls) = hasil { terimaBerkas(urls) }
+        }
+        .alert("Folder baru", isPresented: $tampilFolderBaru) {
+            TextField("Nama folder", text: $namaFolderBaru)
+            Button("Buat") {
+                store.tambahFolder(namaFolderBaru)
+                folderTujuan = namaFolderBaru.trimmingCharacters(in: .whitespaces)
+                namaFolderBaru = ""
+            }
+            Button("Batal", role: .cancel) { namaFolderBaru = "" }
+        }
+    }
+
+    var kartuStatistik: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "paperplane.circle.fill")
+                    .font(.system(size: 44)).foregroundStyle(biruTele)
+                VStack(alignment: .leading) {
+                    Text("Penyimpanan Telegram ta'")
+                        .font(.headline)
+                    Text(store.namaBot.isEmpty ? "Lewat bot pribadi Bos sendiri"
+                         : "Bot @\(store.namaBot)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                statistik("Di Telegram", formatBytes(store.totalTersimpan),
+                          "\(store.files.count) file")
+                statistik("Sudah lega", formatBytes(store.totalDilegakan),
+                          "dihapus dari iPhone")
+                statistik("Sisa iPhone", formatBytes(store.sisaRuangIPhone),
+                          "ruang bebas")
+            }
+        }
+        .padding()
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    func statistik(_ judul: String, _ nilai: String, _ bawah: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(judul).font(.caption2).foregroundStyle(.secondary)
+            Text(nilai).font(.subheadline.bold())
+            Text(bawah).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var kartuBelumSiap: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Belum terhubung ke Telegram", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow).font(.subheadline.bold())
+            Text("Isi token bot dan Chat ID di tab Atur dulu Bos, panduannya ada di sana. Token hanya tersimpan di iPhone ini.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    var kartuUnggah: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Unggah ke Telegram").font(.headline)
+            Text("Masuk folder:").font(.caption).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.folders, id: \.self) { f in
+                        Button(f) { folderTujuan = f }
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(folderTujuan == f ? biruTele : .white.opacity(0.12),
+                                        in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    Button {
+                        tampilFolderBaru = true
+                    } label: {
+                        Label("Baru", systemImage: "plus")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.white.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+            HStack(spacing: 12) {
+                Button {
+                    tampilPicker = true
+                } label: {
+                    Label("Foto / Video", systemImage: "photo.on.rectangle.angled")
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent).tint(biruTele)
+                Button {
+                    tampilImporter = true
+                } label: {
+                    Label("File", systemImage: "doc.badge.plus")
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+            }
+            .disabled(!store.siap || menyiapkan)
+            if menyiapkan {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Menyiapkan file…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text("File besar otomatis dipecah per 19 MB supaya bisa diunduh balik utuh. Sesudah terverifikasi di Telegram, Bos bisa hapus aslinya dari iPhone di tab File Saya.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    var kartuAntrean: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Antrean unggah").font(.headline)
+                Spacer()
+                if store.jobs.contains(where: { $0.selesai }) {
+                    Button("Bersihkan selesai") { store.bersihkanSelesai() }
+                        .font(.caption)
+                }
+            }
+            ForEach(store.jobs) { job in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(job.name).font(.subheadline).lineLimit(1)
+                        Spacer()
+                        Text(formatBytes(job.size)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: job.progress)
+                        .tint(job.gagal ? .red : biruTele)
+                    HStack {
+                        Text(job.status).font(.caption)
+                            .foregroundStyle(job.gagal ? .red : .secondary)
+                        Spacer()
+                        if job.gagal {
+                            Button("Coba lagi") {
+                                Task { await store.cobaLagi(jobId: job.id) }
+                            }
+                            .font(.caption.bold())
+                        }
+                    }
+                }
+                .padding(10)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding()
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    func terimaFoto(_ items: [PhotosPickerItem]) async {
+        menyiapkan = true
+        defer { menyiapkan = false }
+        for item in items {
+            let assetID = item.itemIdentifier
+            let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+            if isVideo, let movie = try? await item.loadTransferable(type: Movie.self) {
+                let nama = namaAsli(assetID: assetID) ?? movie.url.lastPathComponent
+                store.antre(url: movie.url, nama: nama, folder: folderTujuan, assetID: assetID)
+            } else if let data = try? await item.loadTransferable(type: Data.self) {
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                let nama = namaAsli(assetID: assetID) ?? "Foto-\(Int(Date().timeIntervalSince1970)).\(ext)"
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(nama)
+                try? data.write(to: url)
+                store.antre(url: url, nama: nama, folder: folderTujuan, assetID: assetID)
+            }
+        }
+        await store.jalankanAntrean()
+    }
+
+    func namaAsli(assetID: String?) -> String? {
+        guard let assetID else { return nil }
+        let aset = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+        guard let a = aset.firstObject else { return nil }
+        return PHAssetResource.assetResources(for: a).first?.originalFilename
+    }
+
+    func terimaBerkas(_ urls: [URL]) {
+        for url in urls {
+            let akses = url.startAccessingSecurityScopedResource()
+            let tujuan = FileManager.default.temporaryDirectory
+                .appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: tujuan)
+            try? FileManager.default.copyItem(at: url, to: tujuan)
+            if akses { url.stopAccessingSecurityScopedResource() }
+            store.antre(url: tujuan, nama: url.lastPathComponent,
+                        folder: folderTujuan, assetID: nil)
+        }
+        Task { await store.jalankanAntrean() }
+    }
+}
+
+// MARK: - File Saya
+
+struct FileView: View {
+    @EnvironmentObject var store: Store
+    @State private var cari = ""
+    @State private var folderFilter = "Semua"
+    @State private var terpilih: StoredFile?
+
+    var tersaring: [StoredFile] {
+        store.files.filter { f in
+            (folderFilter == "Semua" || f.folder == folderFilter) &&
+            (cari.isEmpty || f.name.localizedCaseInsensitiveContains(cari))
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                gradasi.ignoresSafeArea()
+                VStack(spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(["Semua"] + store.folders, id: \.self) { f in
+                                Button(f) { folderFilter = f }
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(folderFilter == f ? biruTele : .white.opacity(0.12),
+                                                in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                    if tersaring.isEmpty {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Image(systemName: "cloud").font(.system(size: 48))
+                                .foregroundStyle(.secondary)
+                            Text(store.files.isEmpty
+                                 ? "Belum ada file di Telegram.\nUnggah dari tab Beranda Bos."
+                                 : "Tidak ada file yang cocok.")
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.secondary).font(.subheadline)
+                        }
+                        Spacer()
+                    } else {
+                        List(tersaring) { file in
+                            Button { terpilih = file } label: { baris(file) }
+                                .listRowBackground(Color.white.opacity(0.06))
+                        }
+                        .scrollContentBackground(.hidden)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .navigationTitle("File Saya")
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .searchable(text: $cari, prompt: "Cari nama file")
+            .sheet(item: $terpilih) { file in
+                DetailView(file: file).environmentObject(store)
+            }
+        }
+    }
+
+    func baris(_ file: StoredFile) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: file.icon)
+                .font(.title3).foregroundStyle(biruTele)
+                .frame(width: 36, height: 36)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(file.name).font(.subheadline).lineLimit(1).foregroundStyle(.white)
+                Text("📁 \(file.folder) · \(formatBytes(file.size)) · \(file.date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary)
+                if file.freed {
+                    Text("Sudah lega dari iPhone ✓").font(.caption2).foregroundStyle(.green)
+                } else if file.assetID != nil {
+                    Text("Masih ada di Foto iPhone").font(.caption2).foregroundStyle(.yellow)
+                }
+            }
+            Spacer()
+            if file.parts.count > 1 {
+                Text("\(file.parts.count) bagian").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct DetailView: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) var dismiss
+    let file: StoredFile
+    @State private var progresUnduh: Double?
+    @State private var berkasUnduhan: URL?
+    @State private var tampilBagikan = false
+    @State private var kabar: String?
+    @State private var konfirmasiHapusLokal = false
+    @State private var konfirmasiHapusCatatan = false
+
+    var segar: StoredFile {
+        store.files.first(where: { $0.id == file.id }) ?? file
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                gradasi.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 14) {
+                            Image(systemName: segar.icon)
+                                .font(.system(size: 40)).foregroundStyle(biruTele)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(segar.name).font(.headline)
+                                Text("\(formatBytes(segar.size)) · 📁 \(segar.folder)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text("Terunggah \(segar.date.formatted(date: .abbreviated, time: .shortened)) · \(segar.parts.count) bagian di Telegram")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        if let p = progresUnduh {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: p).tint(biruTele)
+                                Text("Mengunduh dari Telegram… \(Int(p * 100))%")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            Task { await unduh() }
+                        } label: {
+                            Label("Unduh kembali", systemImage: "arrow.down.circle.fill")
+                                .frame(maxWidth: .infinity).padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent).tint(biruTele)
+                        .disabled(progresUnduh != nil)
+
+                        if segar.assetID != nil && !segar.freed {
+                            Button(role: .destructive) {
+                                konfirmasiHapusLokal = true
+                            } label: {
+                                Label("Hapus dari iPhone, legakan \(formatBytes(segar.size))",
+                                      systemImage: "trash.fill")
+                                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            }
+                            .buttonStyle(.bordered)
+                            Text("Aman Bos: salinannya sudah terverifikasi di Telegram, bisa diunduh kembali kapan saja dari sini.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if segar.freed {
+                            Label("Sudah lega dari iPhone ✓", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green).font(.subheadline)
+                        }
+                        Menu {
+                            ForEach(store.folders, id: \.self) { f in
+                                Button("Pindah ke \(f)") { store.pindahFolder(segar, ke: f) }
+                            }
+                        } label: {
+                            Label("Pindah folder", systemImage: "folder")
+                        }
+                        Button(role: .destructive) {
+                            konfirmasiHapusCatatan = true
+                        } label: {
+                            Label("Hapus catatan dari daftar", systemImage: "list.bullet")
+                        }
+                        Text("Hapus catatan hanya menghilangkan dari daftar aplikasi ini, file di Telegram tetap ada.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        if let kabar {
+                            Text(kabar).font(.caption).foregroundStyle(.yellow)
+                        }
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle("Detail File")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Tutup") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $tampilBagikan) {
+                if let berkasUnduhan {
+                    BagikanView(items: [berkasUnduhan])
+                }
+            }
+            .confirmationDialog("Hapus asli dari Foto iPhone?",
+                                isPresented: $konfirmasiHapusLokal, titleVisibility: .visible) {
+                Button("Hapus, legakan \(formatBytes(segar.size))", role: .destructive) {
+                    Task { kabar = await store.hapusDariFoto(segar) }
+                }
+                Button("Batal", role: .cancel) {}
+            } message: {
+                Text("Salinannya sudah terverifikasi di Telegram Bos.")
+            }
+            .confirmationDialog("Hapus catatan dari daftar?",
+                                isPresented: $konfirmasiHapusCatatan, titleVisibility: .visible) {
+                Button("Hapus catatan", role: .destructive) {
+                    store.hapusCatatan(segar)
+                    dismiss()
+                }
+                Button("Batal", role: .cancel) {}
+            }
+        }
+    }
+
+    func unduh() async {
+        progresUnduh = 0
+        do {
+            let url = try await store.unduh(segar) { p in
+                Task { @MainActor in progresUnduh = p }
+            }
+            berkasUnduhan = url
+            progresUnduh = nil
+            tampilBagikan = true
+        } catch {
+            progresUnduh = nil
+            kabar = "Unduh gagal: \(error.localizedDescription)"
+        }
+    }
+}
+
+struct BagikanView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Atur
+
+struct AturView: View {
+    @EnvironmentObject var store: Store
+    @State private var kabar: String?
+    @State private var sibuk = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                gradasi.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        panduan
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Token bot").font(.headline)
+                            SecureField("Tempel token dari BotFather", text: $store.token)
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Text("Chat ID tujuan").font(.headline)
+                            HStack {
+                                TextField("Contoh 123456789", text: $store.chatId)
+                                    .textFieldStyle(.roundedBorder)
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .autocorrectionDisabled()
+                                Button("Ambil otomatis") {
+                                    Task { await ambilChatId() }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(store.token.isEmpty || sibuk)
+                            }
+                            Text("Sesudah Bos kirim /start ke bot ta' di Telegram, tekan Ambil otomatis. Atau pakai ID channel pribadi yang bot-nya jadi admin.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Button {
+                                Task { await uji() }
+                            } label: {
+                                if sibuk { ProgressView() }
+                                else {
+                                    Label("Simpan + Uji Koneksi", systemImage: "checkmark.seal.fill")
+                                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent).tint(biruTele)
+                            .disabled(store.token.isEmpty || sibuk)
+                            if let kabar {
+                                Text(kabar).font(.caption).foregroundStyle(.yellow)
+                            }
+                            if store.siap {
+                                Label("Terhubung\(store.namaBot.isEmpty ? "" : " ke @\(store.namaBot)") ✓",
+                                      systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.green).font(.subheadline.bold())
+                            }
+                        }
+                        .padding()
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                        Text("Token hanya tersimpan di Keychain iPhone ini, tidak dikirim ke mana-mana selain api.telegram.org. File Bos masuk ke chat bot/channel pribadi ta' sendiri di Telegram.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle("Atur Telegram")
+            .toolbarColorScheme(.dark, for: .navigationBar)
+        }
+    }
+
+    var panduan: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cara menyiapkan bot, sekali saja").font(.headline)
+            langkah(1, "Di Telegram, buka @BotFather, kirim /newbot, ikuti sampai dapat token.")
+            langkah(2, "Tempel token-nya di bawah ini.")
+            langkah(3, "Buka bot baru ta' di Telegram, tekan Start atau kirim /start.")
+            langkah(4, "Kembali ke sini, tekan Ambil otomatis, lalu Simpan + Uji Koneksi.")
+            langkah(5, "Selesai. Unggah dari tab Beranda, file masuk ke chat bot itu di Telegram ta'.")
+            Text("Catatan jujur: bot Telegram tidak bisa menulis ke Saved Messages, jadi gudangnya chat bot pribadi ta' itu, tetap di akun Telegram Bos sendiri dan bisa dibuka dari HP lain.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    func langkah(_ n: Int, _ teks: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(n)")
+                .font(.caption.bold()).foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(biruTele, in: Circle())
+            Text(teks).font(.subheadline)
+        }
+    }
+
+    func ambilChatId() async {
+        sibuk = true
+        defer { sibuk = false }
+        store.simpanPengaturan()
+        do {
+            let tele = Telegram(token: store.token)
+            if let hasil = try await tele.chatIdDariUpdates() {
+                store.chatId = String(hasil.id)
+                store.simpanPengaturan()
+                kabar = "Chat ID ketemu: \(hasil.id) (\(hasil.nama)). Tekan Simpan + Uji Koneksi."
+            } else {
+                kabar = "Belum ada pesan masuk ke bot. Kirim /start ke bot ta' di Telegram dulu, lalu coba lagi."
+            }
+        } catch {
+            kabar = "Gagal: \(error.localizedDescription). Periksa token-nya Bos."
+        }
+    }
+
+    func uji() async {
+        sibuk = true
+        defer { sibuk = false }
+        store.simpanPengaturan()
+        do {
+            let tele = Telegram(token: store.token)
+            let nama = try await tele.getMe()
+            store.namaBot = nama
+            UserDefaults.standard.set(nama, forKey: "namaBot")
+            kabar = store.chatId.isEmpty
+                ? "Bot @\(nama) hidup ✓. Tinggal isi Chat ID-nya Bos."
+                : "Bot @\(nama) hidup dan siap ✓. Silakan unggah dari Beranda."
+        } catch {
+            kabar = "Gagal: \(error.localizedDescription). Periksa token-nya Bos."
+        }
+    }
+}
