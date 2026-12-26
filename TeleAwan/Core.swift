@@ -3,6 +3,7 @@ import UIKit
 import Security
 import Photos
 import UniformTypeIdentifiers
+import CryptoKit
 
 // MARK: - Model
 
@@ -23,6 +24,7 @@ struct StoredFile: Codable, Identifiable {
     var parts: [Part]
     var assetID: String?      // PHAsset localIdentifier bila dari Foto
     var freed: Bool = false   // sudah dihapus dari iPhone
+    var hash: String?         // SHA-256 isi file, untuk cek duplikat
     var isImage: Bool {
         let ext = (name as NSString).pathExtension.lowercased()
         return ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp"].contains(ext)
@@ -42,6 +44,7 @@ struct UploadJob: Codable, Identifiable {
     /// Nama berkas salinan di folder antrean persisten aplikasi.
     var berkasRelatif: String
     var assetID: String?
+    var hash: String?
     /// Bagian yang sudah terverifikasi file_id-nya di Telegram;
     /// unggahan dilanjutkan dari bagian berikutnya, tidak mengulang.
     var partsSelesai: [Part] = []
@@ -67,6 +70,19 @@ struct UnduhanJob: Codable, Identifiable {
 
 func formatBytes(_ b: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+}
+
+/// SHA-256 isi berkas, dibaca berpotongan supaya file besar aman.
+func hashBerkas(_ url: URL) -> String? {
+    guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? fh.close() }
+    var hasher = SHA256()
+    while true {
+        let data = fh.readData(ofLength: 1 << 20)
+        if data.isEmpty { break }
+        hasher.update(data: data)
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
 // MARK: - Keychain (token bot)
@@ -338,7 +354,7 @@ final class Store: ObservableObject {
 
     // MARK: Unggah
 
-    func antre(url: URL, nama: String, folder: String, assetID: String?) {
+    func antre(url: URL, nama: String, folder: String, assetID: String?, hash: String? = nil) {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         // Salin ke folder antrean persisten: unggahan latar tetap jalan
         // walau aplikasi ditutup, berkas sementara tidak bisa diandalkan.
@@ -348,7 +364,7 @@ final class Store: ObservableObject {
         try? FileManager.default.removeItem(at: tujuan)
         try? FileManager.default.copyItem(at: url, to: tujuan)
         jobs.append(UploadJob(id: id, name: nama, size: size, folder: folder,
-                              berkasRelatif: relatif, assetID: assetID))
+                              berkasRelatif: relatif, assetID: assetID, hash: hash))
         simpanAntrean()
         // Thumbnail galeri dibuat sekarang selagi berkasnya ada lokal.
         if let gambar = Thumbnail.buat(dariBerkas: tujuan, nama: nama) {
@@ -424,7 +440,8 @@ final class Store: ObservableObject {
         guard !urut.isEmpty else { return }
         if !files.contains(where: { $0.name == job.name && $0.date.timeIntervalSinceNow > -60 && $0.parts.count == urut.count }) {
             let tersimpan = StoredFile(name: job.name, size: job.size, folder: job.folder,
-                                       date: Date(), parts: urut, assetID: job.assetID)
+                                       date: Date(), parts: urut, assetID: job.assetID,
+                                       hash: job.hash)
             files.insert(tersimpan, at: 0)
             Thumbnail.pindah(dari: job.id, ke: tersimpan.id)
             simpan()
@@ -710,6 +727,55 @@ final class Store: ObservableObject {
         if let i = files.firstIndex(where: { $0.id == file.id }) {
             files[i].freed = true
             simpan()
+        }
+    }
+
+    // MARK: Duplikat
+
+    /// File lama yang sama isinya (hash sama), atau nama+ukuran sama
+    /// untuk file lama yang belum punya hash. Juga cek antrean unggah.
+    func cariDuplikat(nama: String, size: Int64, hash: String?) -> String? {
+        if let hash {
+            if let f = files.first(where: { $0.hash == hash }) {
+                return "sudah ada sebagai \(f.name) di folder \(f.folder) (\(f.date.formatted(date: .abbreviated, time: .shortened)))"
+            }
+            if jobs.contains(where: { !$0.selesai && $0.hash == hash }) {
+                return "sedang ada di antrean unggah"
+            }
+        }
+        if let f = files.first(where: {
+            $0.name.localizedCaseInsensitiveCompare(nama) == .orderedSame && $0.size == size
+        }) {
+            return "nama dan ukurannya sama dengan \(f.name) di folder \(f.folder) (\(f.date.formatted(date: .abbreviated, time: .shortened)))"
+        }
+        return nil
+    }
+
+    /// Kelompok file duplikat di daftar: hash sama, atau nama+ukuran
+    /// sama bila hash belum ada. Tiap kelompok urut terbaru dulu.
+    func kelompokDuplikat() -> [[StoredFile]] {
+        var grup: [String: [StoredFile]] = [:]
+        for f in files {
+            let kunci = f.hash.map { "hash:\($0)" }
+                ?? "nama:\(f.name.lowercased())|\(f.size)"
+            grup[kunci, default: []].append(f)
+        }
+        return grup.values
+            .filter { $0.count > 1 }
+            .map { $0.sorted { $0.date > $1.date } }
+            .sorted { ($0.first?.name ?? "") < ($1.first?.name ?? "") }
+    }
+
+    /// Hapus duplikat satu kelompok, sisakan yang terbaru.
+    /// Yang dihapus catatan di daftar aplikasi; file di Telegram tetap.
+    func hapusDuplikatSisakanTerbaru(_ kelompok: [StoredFile]) {
+        let urut = kelompok.sorted { $0.date > $1.date }
+        for f in urut.dropFirst() { hapusCatatan(f) }
+    }
+
+    func hapusSemuaDuplikat() {
+        for kelompok in kelompokDuplikat() {
+            hapusDuplikatSisakanTerbaru(kelompok)
         }
     }
 

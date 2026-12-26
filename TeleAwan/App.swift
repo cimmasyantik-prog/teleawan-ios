@@ -77,6 +77,16 @@ struct Movie: Transferable {
     }
 }
 
+struct CalonUnggah: Identifiable {
+    let id = UUID()
+    var url: URL
+    var nama: String
+    var assetID: String?
+    var size: Int64
+    var hash: String?
+    var keteranganDuplikat: String?
+}
+
 struct BerandaView: View {
     @EnvironmentObject var store: Store
     @State private var pilihFoto: [PhotosPickerItem] = []
@@ -86,6 +96,8 @@ struct BerandaView: View {
     @State private var namaFolderBaru = ""
     @State private var tampilFolderBaru = false
     @State private var menyiapkan = false
+    @State private var calonTertahan: [CalonUnggah] = []
+    @State private var tampilPeringatanDuplikat = false
 
     var body: some View {
         NavigationStack {
@@ -118,6 +130,16 @@ struct BerandaView: View {
         .fileImporter(isPresented: $tampilImporter, allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { hasil in
             if case .success(let urls) = hasil { terimaBerkas(urls) }
+        }
+        .alert("File duplikat terdeteksi", isPresented: $tampilPeringatanDuplikat) {
+            Button("Tetap lanjutkan semua") { antrekan(calonTertahan); calonTertahan = [] }
+            Button("Lewati yang duplikat") {
+                antrekan(calonTertahan.filter { $0.keteranganDuplikat == nil })
+                calonTertahan = []
+            }
+            Button("Batal", role: .cancel) { calonTertahan = [] }
+        } message: {
+            Text(pesanDuplikat)
         }
         .alert("Folder baru", isPresented: $tampilFolderBaru) {
             TextField("Nama folder", text: $namaFolderBaru)
@@ -274,24 +296,71 @@ struct BerandaView: View {
         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
     }
 
+    var pesanDuplikat: String {
+        let dup = calonTertahan.filter { $0.keteranganDuplikat != nil }
+        let daftar = dup.prefix(5).map {
+            "• \($0.nama) (\(formatBytes($0.size))) — \($0.keteranganDuplikat ?? "")"
+        }.joined(separator: "\n")
+        let sisa = dup.count > 5 ? "\n…dan \(dup.count - 5) file duplikat lain" : ""
+        return "\(dup.count) dari \(calonTertahan.count) file tampaknya duplikat Bos:\n\(daftar)\(sisa)\n\nTetap dilanjutkan unggahnya, atau lewati yang duplikat?"
+    }
+
+    /// Cek duplikat dulu: ada yang sama, tanya Bos tetap lanjut atau
+    /// lewati. Tidak ada duplikat, langsung antre.
+    func prosesCalon(_ calon: [CalonUnggah]) {
+        var hasil: [CalonUnggah] = []
+        var hashBatch: Set<String> = []
+        for var c in calon {
+            c.hash = hashBerkas(c.url)
+            c.keteranganDuplikat = store.cariDuplikat(nama: c.nama, size: c.size, hash: c.hash)
+            if c.keteranganDuplikat == nil, let h = c.hash, hashBatch.contains(h) {
+                c.keteranganDuplikat = "sama dengan file lain yang baru Bos pilih ini"
+            }
+            if let h = c.hash { hashBatch.insert(h) }
+            hasil.append(c)
+        }
+        if hasil.contains(where: { $0.keteranganDuplikat != nil }) {
+            calonTertahan = hasil
+            tampilPeringatanDuplikat = true
+        } else {
+            antrekan(hasil)
+        }
+    }
+
+    func antrekan(_ calon: [CalonUnggah]) {
+        for c in calon {
+            store.antre(url: c.url, nama: c.nama, folder: folderTujuan,
+                        assetID: c.assetID, hash: c.hash)
+        }
+        if !calon.isEmpty { Task { await store.jalankanAntrean() } }
+    }
+
+    func ukuranBerkas(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
     func terimaFoto(_ items: [PhotosPickerItem]) async {
         menyiapkan = true
         defer { menyiapkan = false }
+        var calon: [CalonUnggah] = []
         for item in items {
             let assetID = item.itemIdentifier
             let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
             if isVideo, let movie = try? await item.loadTransferable(type: Movie.self) {
                 let nama = namaAsli(assetID: assetID) ?? movie.url.lastPathComponent
-                store.antre(url: movie.url, nama: nama, folder: folderTujuan, assetID: assetID)
+                calon.append(CalonUnggah(url: movie.url, nama: nama, assetID: assetID,
+                                         size: ukuranBerkas(movie.url)))
             } else if let data = try? await item.loadTransferable(type: Data.self) {
                 let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
                 let nama = namaAsli(assetID: assetID) ?? "Foto-\(Int(Date().timeIntervalSince1970)).\(ext)"
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(nama)
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + "-" + nama)
                 try? data.write(to: url)
-                store.antre(url: url, nama: nama, folder: folderTujuan, assetID: assetID)
+                calon.append(CalonUnggah(url: url, nama: nama, assetID: assetID,
+                                         size: Int64(data.count)))
             }
         }
-        await store.jalankanAntrean()
+        prosesCalon(calon)
     }
 
     func namaAsli(assetID: String?) -> String? {
@@ -302,17 +371,17 @@ struct BerandaView: View {
     }
 
     func terimaBerkas(_ urls: [URL]) {
+        var calon: [CalonUnggah] = []
         for url in urls {
             let akses = url.startAccessingSecurityScopedResource()
             let tujuan = FileManager.default.temporaryDirectory
-                .appendingPathComponent(url.lastPathComponent)
-            try? FileManager.default.removeItem(at: tujuan)
+                .appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
             try? FileManager.default.copyItem(at: url, to: tujuan)
             if akses { url.stopAccessingSecurityScopedResource() }
-            store.antre(url: tujuan, nama: url.lastPathComponent,
-                        folder: folderTujuan, assetID: nil)
+            calon.append(CalonUnggah(url: tujuan, nama: url.lastPathComponent,
+                                     assetID: nil, size: ukuranBerkas(tujuan)))
         }
-        Task { await store.jalankanAntrean() }
+        prosesCalon(calon)
     }
 }
 
@@ -325,6 +394,7 @@ struct FileView: View {
     @State private var terpilih: StoredFile?
     @State private var pratinjau: StoredFile?
     @State private var modeGaleri = true
+    @State private var tampilDuplikat = false
 
     var tersaring: [StoredFile] {
         store.files.filter { f in
@@ -400,6 +470,18 @@ struct FileView: View {
             }
             .navigationTitle("File Saya")
             .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        tampilDuplikat = true
+                    } label: {
+                        Label("Cek File Duplikat", systemImage: "doc.on.doc.fill")
+                    }
+                }
+            }
+            .sheet(isPresented: $tampilDuplikat) {
+                DuplikatView().environmentObject(store)
+            }
             .searchable(text: $cari, prompt: "Cari nama file")
             .sheet(item: $terpilih) { file in
                 DetailView(file: file).environmentObject(store)
@@ -429,6 +511,129 @@ struct FileView: View {
             Spacer()
             if file.parts.count > 1 {
                 Text("\(file.parts.count) bagian").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Cek file duplikat: kelompok file yang sama, opsi hapus duplikat
+/// sisakan terbaru, atau hapus satu-satu dari daftar.
+struct DuplikatView: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) var dismiss
+    @State private var konfirmasiHapusSemua = false
+    @State private var kabar: String?
+
+    var kelompok: [[StoredFile]] { store.kelompokDuplikat() }
+    var jumlahDuplikat: Int { kelompok.reduce(0) { $0 + $1.count - 1 } }
+    var legaDuplikat: Int64 {
+        kelompok.reduce(Int64(0)) { total, grup in
+            total + grup.dropFirst().reduce(Int64(0)) { $0 + $1.size }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                gradasi.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if kelompok.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 48)).foregroundStyle(.green)
+                                Text("Tidak ada file duplikat Bos ✓")
+                                    .font(.headline)
+                                Text("Semua \(store.files.count) file di daftar isinya beda-beda.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 60)
+                        } else {
+                            Text("Ketemu \(kelompok.count) kelompok duplikat, \(jumlahDuplikat) file salinan ekstra (\(formatBytes(legaDuplikat))).")
+                                .font(.subheadline)
+                            Button(role: .destructive) {
+                                konfirmasiHapusSemua = true
+                            } label: {
+                                Label("Hapus semua duplikat, sisakan terbaru",
+                                      systemImage: "trash.fill")
+                                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            }
+                            .buttonStyle(.borderedProminent).tint(.red)
+                            Text("Yang dihapus catatan duplikatnya dari daftar aplikasi ini Bos. File di Telegram tetap ada, yang tersisa di daftar yang paling baru.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            ForEach(Array(kelompok.enumerated()), id: \.offset) { _, grup in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text(grup.first?.name ?? "")
+                                            .font(.subheadline.bold()).lineLimit(1)
+                                        Spacer()
+                                        Text("\(grup.count) salinan")
+                                            .font(.caption).foregroundStyle(.yellow)
+                                    }
+                                    ForEach(Array(grup.enumerated()), id: \.element.id) { i, file in
+                                        HStack(spacing: 10) {
+                                            Image(systemName: file.icon)
+                                                .foregroundStyle(biruTele)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(i == 0 ? "Terbaru, dipertahankan ✓" : "Duplikat")
+                                                    .font(.caption.bold())
+                                                    .foregroundStyle(i == 0 ? .green : .yellow)
+                                                Text("📁 \(file.folder) · \(formatBytes(file.size)) · \(file.date.formatted(date: .abbreviated, time: .shortened))")
+                                                    .font(.caption2).foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            if i > 0 {
+                                                Button(role: .destructive) {
+                                                    store.hapusCatatan(file)
+                                                    kabar = "Duplikat \(file.name) dihapus dari daftar."
+                                                } label: {
+                                                    Label("Hapus", systemImage: "trash")
+                                                        .font(.caption.bold())
+                                                }
+                                                .buttonStyle(.bordered).tint(.red)
+                                            }
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        store.hapusDuplikatSisakanTerbaru(grup)
+                                        kabar = "Duplikat \(grup.first?.name ?? "") dihapus, tersisa yang terbaru."
+                                    } label: {
+                                        Label("Hapus duplikat kelompok ini",
+                                              systemImage: "doc.on.doc.fill")
+                                            .font(.caption.bold())
+                                    }
+                                    .buttonStyle(.bordered).tint(.red)
+                                }
+                                .padding(12)
+                                .background(.white.opacity(0.07),
+                                            in: RoundedRectangle(cornerRadius: 16))
+                            }
+                        }
+                        if let kabar {
+                            Text(kabar).font(.caption).foregroundStyle(.green)
+                        }
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle("Cek File Duplikat")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Tutup") { dismiss() }
+                }
+            }
+            .confirmationDialog("Hapus semua duplikat?",
+                                isPresented: $konfirmasiHapusSemua, titleVisibility: .visible) {
+                Button("Hapus \(jumlahDuplikat) duplikat, sisakan terbaru", role: .destructive) {
+                    store.hapusSemuaDuplikat()
+                    kabar = "Semua duplikat dihapus dari daftar, tersisa yang terbaru tiap file."
+                }
+                Button("Batal", role: .cancel) {}
+            } message: {
+                Text("Catatan duplikatnya hilang dari daftar aplikasi ini. File di Telegram tetap ada Bos.")
             }
         }
     }
