@@ -103,6 +103,9 @@ enum PengingatSign {
             konten.body = isi
             konten.sound = .default
             konten.userInfo = ["signUlang": true]
+            if let lampiran = lampiranIkonNotifikasi() {
+                konten.attachments = [lampiran]
+            }
             if jeda > 60 {
                 let trigger = UNTimeIntervalNotificationTrigger(timeInterval: jeda, repeats: false)
                 pusat.add(UNNotificationRequest(identifier: id, content: konten, trigger: trigger))

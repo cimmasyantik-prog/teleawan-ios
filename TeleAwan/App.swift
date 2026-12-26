@@ -23,6 +23,7 @@ struct TeleAwanApp: App {
     @Environment(\.scenePhase) var fase
     init() {
         UNUserNotificationCenter.current().delegate = DelegateNotifikasi.bersama
+        SinkronLatar.daftar()
     }
     var body: some Scene {
         WindowGroup {
@@ -30,7 +31,15 @@ struct TeleAwanApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear { PengingatSign.mintaIzinDanJadwalkan() }
                 .onChange(of: fase) { _, f in
-                    if f == .active { PengingatSign.catatDanJadwalkan() }
+                    if f == .active {
+                        PengingatSign.catatDanJadwalkan()
+                        if store.sinkronAktif && !store.sinkronJeda {
+                            Task { @MainActor in await store.pindaiSinkron() }
+                        }
+                    }
+                    if f == .background && store.sinkronAktif {
+                        SinkronLatar.jadwalkan()
+                    }
                 }
         }
     }
@@ -112,6 +121,7 @@ struct BerandaView: View {
                         if !store.siap {
                             kartuBelumSiap
                         }
+                        kartuSinkron
                         kartuUnggah
                         if !store.jobs.isEmpty { kartuAntrean }
                     }
@@ -200,6 +210,77 @@ struct BerandaView: View {
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    /// Mode sinkronisasi (Auto Sync): nyalakan sekali, sesudah itu
+    /// foto/video baru otomatis naik ke Telegram tanpa ketuk manual.
+    var kartuSinkron: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.title2).foregroundStyle(biruTele)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Mode Sinkronisasi").font(.headline)
+                    Text("Auto sync foto/video ke Telegram")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { store.sinkronAktif },
+                    set: { store.aturSinkron(aktif: $0) }))
+                    .labelsHidden().tint(biruTele)
+            }
+            Text(store.statusSinkron)
+                .font(.caption).foregroundStyle(.secondary)
+            if store.sinkronAktif {
+                Toggle(isOn: Binding(
+                    get: { store.sinkronWifiSaja },
+                    set: { store.aturSinkronWifiSaja($0) })) {
+                    Label(store.diWifi ? "Wi-Fi saja (sedang di Wi-Fi)"
+                          : "Wi-Fi saja (belum di Wi-Fi)",
+                          systemImage: "wifi")
+                        .font(.subheadline)
+                }
+                .tint(biruTele)
+                Picker("Cakupan", selection: Binding(
+                    get: { store.sinkronSemuaLama },
+                    set: { store.aturSinkronSemuaLama($0) })) {
+                    Text("Foto/video baru saja").tag(false)
+                    Text("Semua belum tersinkron").tag(true)
+                }
+                .pickerStyle(.segmented)
+                HStack(spacing: 12) {
+                    Button {
+                        store.aturSinkronJeda(!store.sinkronJeda)
+                    } label: {
+                        Label(store.sinkronJeda ? "Lanjut" : "Jeda",
+                              systemImage: store.sinkronJeda
+                              ? "play.circle.fill" : "pause.circle.fill")
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(store.sinkronJeda ? .green : .orange)
+                    Button {
+                        Task { await store.pindaiSinkron() }
+                    } label: {
+                        Label("Sinkronkan sekarang",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.sinkronJeda)
+                }
+                .font(.subheadline.bold())
+                if let terakhir = store.terakhirSinkron {
+                    Text("Terakhir semua tersinkron: \(terakhir.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Text("Sesudah dinyalakan, foto/video baru langsung naik sendiri selagi TeleAwan hidup, saat aplikasi dibuka, dan lewat penyegaran latar iOS. Unggahannya lanjut di latar belakang walau aplikasi ditutup. Yang sudah ada di Telegram tidak diunggah ulang.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
     }
 
     var kartuUnggah: some View {

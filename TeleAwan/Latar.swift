@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import UserNotifications
 
 /// Mesin transfer latar: unggah/unduh memakai URLSession background,
@@ -132,12 +133,34 @@ enum FolderAplikasi {
     }
 }
 
+/// Lampiran logo TeleAwan untuk notifikasi, supaya gambar yang
+/// tampil di notifikasi jelas logo awan Telegram — bukan grid kotak
+/// placeholder. Ikon kecil di kiri notifikasi tetap ikon aplikasi
+/// dari asset catalog (semua ukuran, termasuk 20pt untuk notifikasi,
+/// plus berkas ikon lepas di bundel).
+func lampiranIkonNotifikasi() -> UNNotificationAttachment? {
+    guard let gambar = UIImage(named: "LogoTeleAwan"),
+          let data = gambar.jpegData(compressionQuality: 0.9) else { return nil }
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("teleawan-ikon-\(UUID().uuidString).jpg")
+    do {
+        try data.write(to: url)
+        return try UNNotificationAttachment(identifier: "ikon-teleawan",
+                                            url: url, options: nil)
+    } catch {
+        return nil
+    }
+}
+
 /// Notifikasi lokal selesai/gagal transfer.
 func kabariTransfer(judul: String, isi: String) {
     let konten = UNMutableNotificationContent()
     konten.title = judul
     konten.body = isi
     konten.sound = .default
+    if let lampiran = lampiranIkonNotifikasi() {
+        konten.attachments = [lampiran]
+    }
     let req = UNNotificationRequest(identifier: UUID().uuidString,
                                     content: konten, trigger: nil)
     UNUserNotificationCenter.current().add(req)

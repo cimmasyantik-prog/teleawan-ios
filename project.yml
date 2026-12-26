@@ -17,14 +17,19 @@ targets:
       properties:
         CFBundleDevelopmentRegion: id
         CFBundleDisplayName: TeleAwan
-        CFBundleShortVersionString: "1.3.3"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "8"
         UILaunchScreen:
           UIColorName: LaunchBackground
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         NSPhotoLibraryUsageDescription: Foto dan video untuk diunggah ke Telegram pribadi ta', dan dihapus dari iPhone sesudah terunggah terverifikasi bila Bos mau.
         NSPhotoLibraryAddUsageDescription: Menyimpan kembali file dari Telegram ke Foto.
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.cimma.teleawan.sinkron
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -39,8 +44,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cimma.teleawan
-        MARKETING_VERSION: "1.3.3"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

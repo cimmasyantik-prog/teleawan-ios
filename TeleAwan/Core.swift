@@ -52,6 +52,9 @@ struct UploadJob: Codable, Identifiable {
     var status: String = "Mengantre"
     var gagal: Bool = false
     var selesai: Bool = false
+    /// true bila dari Auto Sync (tunduk pilihan Wi-Fi saja + Jeda).
+    /// Opsional supaya antrean lama tetap terbaca.
+    var sinkron: Bool? = nil
     var localURL: URL { FolderAplikasi.antrean.appendingPathComponent(berkasRelatif) }
 }
 
@@ -251,6 +254,26 @@ final class Store: ObservableObject {
     @Published var sedangUnggah = false
     @Published var pesan: String?
     @Published var unduhan: [UUID: UnduhanJob] = [:]
+    // Mode sinkronisasi (Auto Sync), lihat Sinkron.swift.
+    @Published var sinkronAktif: Bool =
+        UserDefaults.standard.bool(forKey: "ta.sinkron.aktif")
+    @Published var sinkronWifiSaja: Bool =
+        UserDefaults.standard.object(forKey: "ta.sinkron.wifiSaja") == nil
+        ? true : UserDefaults.standard.bool(forKey: "ta.sinkron.wifiSaja")
+    @Published var sinkronJeda: Bool =
+        UserDefaults.standard.bool(forKey: "ta.sinkron.jeda")
+    @Published var sinkronSemuaLama: Bool =
+        UserDefaults.standard.bool(forKey: "ta.sinkron.semuaLama")
+    @Published var statusSinkron: String = "Auto sync mati."
+    @Published var menungguSinkron: Int = 0
+    @Published var terakhirSinkron: Date? = {
+        let t = UserDefaults.standard.double(forKey: "ta.sinkron.terakhir")
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }()
+    @Published var diWifi: Bool = false
+    var pengamatFoto: PengamatFoto?
+    var monitorJaringan: MonitorJaringan?
+    var sedangPindaiSinkron = false
     private var penunggu: [String: CheckedContinuation<Result<Data, Error>, Never>] = [:]
 
     /// Bot API: unggah maks 50 MB, unduh maks 20 MB. Potongan 19 MB supaya bisa diunduh balik.
@@ -282,6 +305,7 @@ final class Store: ObservableObject {
         }
         // Lanjutkan antrean/unduhan yang tertinggal (aplikasi sempat
         // ditutup/dihentikan sistem) begitu aplikasi dibuka lagi.
+        mulaiSinkronisasi()
         Task { @MainActor in
             await self.lanjutkanUnduhan()
             await self.jalankanAntrean()
@@ -354,7 +378,7 @@ final class Store: ObservableObject {
 
     // MARK: Unggah
 
-    func antre(url: URL, nama: String, folder: String, assetID: String?, hash: String? = nil) {
+    func antre(url: URL, nama: String, folder: String, assetID: String?, hash: String? = nil, sinkron: Bool = false) {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         // Salin ke folder antrean persisten: unggahan latar tetap jalan
         // walau aplikasi ditutup, berkas sementara tidak bisa diandalkan.
@@ -364,7 +388,8 @@ final class Store: ObservableObject {
         try? FileManager.default.removeItem(at: tujuan)
         try? FileManager.default.copyItem(at: url, to: tujuan)
         jobs.append(UploadJob(id: id, name: nama, size: size, folder: folder,
-                              berkasRelatif: relatif, assetID: assetID, hash: hash))
+                              berkasRelatif: relatif, assetID: assetID, hash: hash,
+                              sinkron: sinkron ? true : nil))
         simpanAntrean()
         // Thumbnail galeri dibuat sekarang selagi berkasnya ada lokal.
         if let gambar = Thumbnail.buat(dariBerkas: tujuan, nama: nama) {
@@ -378,6 +403,9 @@ final class Store: ObservableObject {
         defer { sedangUnggah = false }
         let tele = Telegram(token: token)
         for job in jobs where !job.selesai && !job.gagal {
+            // Pekerjaan Auto Sync tunduk Jeda + Wi-Fi saja; unggahan
+            // manual Bos tetap jalan.
+            if job.sinkron == true && !bolehSinkronSekarang { continue }
             await unggahSatu(jobId: job.id, tele: tele)
         }
     }

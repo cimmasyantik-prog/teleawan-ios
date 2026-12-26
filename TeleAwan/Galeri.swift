@@ -176,6 +176,7 @@ struct PratinjauView: View {
     @State private var skala: CGFloat = 1
     @State private var skalaTerakhir: CGFloat = 1
     @State private var pemutar: AVPlayer?
+    @State private var streaming: PemutarStreaming?
     @State private var memuatVideo = false
     @State private var kabarVideo: String?
 
@@ -210,7 +211,7 @@ struct PratinjauView: View {
                 if let berkasBagikan { BagikanView(items: [berkasBagikan]) }
             }
             .task { await siapkanPemutar() }
-            .onDisappear { pemutar?.pause() }
+            .onDisappear { pemutar?.pause(); pemutar = nil; streaming = nil }
             .onChange(of: store.unduhan[segar.id]?.selesai) { _, selesai in
                 // Video banyak bagian: begitu unduhan latar selesai,
                 // langsung diputar di sini tanpa Bos menekan apa pun.
@@ -254,7 +255,7 @@ struct PratinjauView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal)
                 Text(segar.isVideo
-                     ? (kabarVideo ?? "Menyiapkan putaran langsung dari Telegram…")
+                     ? (kabarVideo ?? "Menyiapkan streaming langsung dari Telegram…")
                      : "Ini thumbnail-nya. Unduh dulu di latar untuk ukuran penuh dan membagikannya.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).padding(.horizontal, 32)
@@ -279,6 +280,10 @@ struct PratinjauView: View {
                 Text(u.gagal ? u.status
                      : "\(u.status) — \(Int(u.progres * 100))%, boleh tutup aplikasi")
                     .font(.caption).foregroundStyle(u.gagal ? .red : .secondary)
+            }
+            if let kabarVideo, pemutar != nil {
+                Text(kabarVideo).font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
             if let kabar {
                 Text(kabar).font(.caption).foregroundStyle(.yellow)
@@ -316,37 +321,50 @@ struct PratinjauView: View {
         p.play()
     }
 
-    /// Video langsung diputar di aplikasi: salinan lokal bila ada,
-    /// kalau tidak streaming langsung dari Telegram (satu bagian,
-    /// tanpa unduh penuh dulu). Video besar banyak bagian diunduh
-    /// di latar lalu otomatis diputar begitu utuh.
+    /// Video langsung streaming diputar di aplikasi TANPA unduh
+    /// penuh dulu dan tanpa menyimpan permanen di iPhone, termasuk
+    /// video besar banyak bagian: pemutar meminta byte seperlunya
+    /// dan hanya potongan Telegram yang memuat byte itu yang diambil
+    /// (lihat Streaming.swift). Salinan lokal yang memang sudah ada
+    /// tetap diputar dari iPhone.
     func siapkanPemutar() async {
         await store.siapkanThumbnail(segar)
         guard segar.isVideo else { return }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         if let hasil = store.urlHasilUnduhan(segar) {
+            kabarVideo = "Diputar dari salinan yang sudah ada di iPhone."
             putar(url: hasil)
             return
         }
-        if segar.parts.count == 1, let part = segar.parts.first, !store.token.isEmpty {
-            memuatVideo = true
-            kabarVideo = "Memutar langsung dari Telegram, tanpa unduh penuh dulu…"
-            do {
-                let url = try await Telegram(token: store.token)
-                    .urlUnduhBagian(fileId: part.fileId)
-                memuatVideo = false
-                kabarVideo = nil
-                putar(url: url)
-            } catch {
-                memuatVideo = false
-                kabarVideo = "Streaming langsung gagal (\(error.localizedDescription)). Mengunduh di latar, video otomatis diputar begitu selesai."
-                store.mulaiUnduhLatar(segar)
-            }
+        let ext = (segar.name as NSString).pathExtension.lowercased()
+        guard ["mp4", "mov", "m4v"].contains(ext) else {
+            kabarVideo = "Format .\(ext) tidak bisa diputar langsung oleh iPhone Bos. Tekan Unduh di latar, sesudah selesai bisa dikirim ke aplikasi pemutar lain."
             return
         }
-        kabarVideo = "Video besar \(segar.parts.count) bagian: mengunduh di latar, otomatis diputar di sini begitu utuh. Boleh tutup aplikasi, progresnya di bawah."
-        store.mulaiUnduhLatar(segar)
+        guard !store.token.isEmpty, !segar.parts.isEmpty else {
+            kabarVideo = "Token bot belum diisi di tab Atur, jadi belum bisa streaming dari Telegram."
+            return
+        }
+        memuatVideo = false
+        kabarVideo = segar.parts.count > 1
+            ? "Streaming langsung dari Telegram per bagian (\(segar.parts.count) bagian), tanpa unduh penuh dan tidak disimpan di iPhone."
+            : "Streaming langsung dari Telegram, tanpa unduh penuh dan tidak disimpan di iPhone."
+        let mesin = PemutarStreaming(file: segar, token: store.token)
+        streaming = mesin
+        let p = mesin.buatPemutar()
+        pemutar = p
+        p.play()
+        // Bila streaming ternyata gagal (jaringan/token), katakan
+        // jujur dan tawarkan unduh latar — tidak diam membeku.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if let item = p.currentItem, item.status == .failed {
+                kabarVideo = "Streaming gagal (\(item.error?.localizedDescription ?? "tidak diketahui")). Tekan Unduh di latar Bos, video otomatis diputar begitu utuh."
+                pemutar = nil
+                streaming = nil
+            }
+        }
     }
 
     func bagikan() async {
