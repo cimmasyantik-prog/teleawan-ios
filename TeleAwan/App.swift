@@ -245,8 +245,8 @@ struct BerandaView: View {
                 Picker("Cakupan", selection: Binding(
                     get: { store.sinkronSemuaLama },
                     set: { store.aturSinkronSemuaLama($0) })) {
-                    Text("Foto/video baru saja").tag(false)
-                    Text("Semua belum tersinkron").tag(true)
+                    Text("Baru saja").tag(false)
+                    Text("Semua lama + baru").tag(true)
                 }
                 .pickerStyle(.segmented)
                 HStack(spacing: 12) {
@@ -276,7 +276,7 @@ struct BerandaView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            Text("Sesudah dinyalakan, foto/video baru langsung naik sendiri selagi TeleAwan hidup, saat aplikasi dibuka, dan lewat penyegaran latar iOS. Unggahannya lanjut di latar belakang walau aplikasi ditutup. Yang sudah ada di Telegram tidak diunggah ulang.")
+            Text("Sesudah dinyalakan, file lama galeri yang belum terunggah ikut naik otomatis (pilihan Semua lama + baru, bisa diganti Baru saja), dan foto/video baru langsung naik sendiri selagi TeleAwan hidup, saat aplikasi dibuka, dan lewat penyegaran latar iOS. Unggahannya lanjut di latar belakang walau aplikasi ditutup. Yang sudah ada di Telegram tidak diunggah ulang.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding()

@@ -262,8 +262,11 @@ final class Store: ObservableObject {
         ? true : UserDefaults.standard.bool(forKey: "ta.sinkron.wifiSaja")
     @Published var sinkronJeda: Bool =
         UserDefaults.standard.bool(forKey: "ta.sinkron.jeda")
+    /// Bawaan: semua file lama galeri yang belum terunggah ikut naik.
+    /// Bos bisa ganti ke "baru saja" di kartu Mode Sinkronisasi.
     @Published var sinkronSemuaLama: Bool =
-        UserDefaults.standard.bool(forKey: "ta.sinkron.semuaLama")
+        UserDefaults.standard.object(forKey: "ta.sinkron.semuaLama") == nil
+        ? true : UserDefaults.standard.bool(forKey: "ta.sinkron.semuaLama")
     @Published var statusSinkron: String = "Auto sync mati."
     @Published var menungguSinkron: Int = 0
     @Published var terakhirSinkron: Date? = {
