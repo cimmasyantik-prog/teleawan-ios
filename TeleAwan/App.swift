@@ -286,7 +286,7 @@ struct BerandaView: View {
     var kartuUnggah: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unggah ke Telegram").font(.headline)
-            Text("Masuk folder:").font(.caption).foregroundStyle(.secondary)
+            Text("Masuk folder (foto otomatis ke Foto, video ke Video; folder buatan sendiri tetap dipakai):").font(.caption).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(store.folders, id: \.self) { f in

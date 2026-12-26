@@ -55,6 +55,10 @@ struct UploadJob: Codable, Identifiable {
     /// true bila dari Auto Sync (tunduk pilihan Wi-Fi saja + Jeda).
     /// Opsional supaya antrean lama tetap terbaca.
     var sinkron: Bool? = nil
+    /// Berapa kali unggahan ini sudah gagal; yang merah dicoba lagi
+    /// otomatis sampai batasnya, tidak menunggu Bos ketuk Coba lagi.
+    /// Opsional supaya antrean lama tetap terbaca.
+    var percobaan: Int? = nil
     var localURL: URL { FolderAplikasi.antrean.appendingPathComponent(berkasRelatif) }
 }
 
@@ -312,6 +316,10 @@ final class Store: ObservableObject {
         Task { @MainActor in
             await self.lanjutkanUnduhan()
             await self.jalankanAntrean()
+            // Unggahan merah peninggalan sesi lalu dicoba lagi otomatis.
+            for job in self.jobs where job.gagal && !job.selesai {
+                self.jadwalCobaLagiOtomatis(jobId: job.id, jedaDetik: 5)
+            }
         }
     }
 
@@ -324,6 +332,16 @@ final class Store: ObservableObject {
            let daftar = try? JSONDecoder().decode([StoredFile].self, from: d) {
             files = daftar.sorted { $0.date > $1.date }
         }
+        // Catatan lama yang salah kategori (mis. video masuk Foto
+        // karena folder Foto sedang dipilih) dipindah ke folder
+        // sesuai jenisnya.
+        var berubah = false
+        for i in files.indices {
+            let benar = Self.folderSesuaiJenis(nama: files[i].name,
+                                               folderPilihan: files[i].folder)
+            if benar != files[i].folder { files[i].folder = benar; berubah = true }
+        }
+        if berubah { simpan() }
     }
 
     func simpan() {
@@ -351,6 +369,13 @@ final class Store: ObservableObject {
         if let d = try? Data(contentsOf: berkasAntrean),
            let daftar = try? JSONDecoder().decode([UploadJob].self, from: d) {
             jobs = daftar
+            var berubah = false
+            for i in jobs.indices {
+                let benar = Self.folderSesuaiJenis(nama: jobs[i].name,
+                                                   folderPilihan: jobs[i].folder)
+                if benar != jobs[i].folder { jobs[i].folder = benar; berubah = true }
+            }
+            if berubah { simpanAntrean() }
         }
     }
     func simpanUnduhan() {
@@ -372,6 +397,18 @@ final class Store: ObservableObject {
         chatId = chatId.trimmingCharacters(in: .whitespaces)
     }
 
+    /// Folder bawaan mengikuti jenis file: video selalu masuk Video,
+    /// foto selalu masuk Foto, file lain masuk Dokumen. Folder buatan
+    /// Bos sendiri tetap dihormati apa adanya.
+    static func folderSesuaiJenis(nama: String, folderPilihan: String) -> String {
+        let bawaan = ["Umum", "Foto", "Video", "Dokumen"]
+        guard bawaan.contains(folderPilihan) else { return folderPilihan }
+        let ext = (nama as NSString).pathExtension.lowercased()
+        if ["mp4", "mov", "m4v", "avi", "mkv"].contains(ext) { return "Video" }
+        if ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp"].contains(ext) { return "Foto" }
+        return "Dokumen"
+    }
+
     func tambahFolder(_ nama: String) {
         let n = nama.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty, !folders.contains(n) else { return }
@@ -390,7 +427,8 @@ final class Store: ObservableObject {
         let tujuan = FolderAplikasi.antrean.appendingPathComponent(relatif)
         try? FileManager.default.removeItem(at: tujuan)
         try? FileManager.default.copyItem(at: url, to: tujuan)
-        jobs.append(UploadJob(id: id, name: nama, size: size, folder: folder,
+        jobs.append(UploadJob(id: id, name: nama, size: size,
+                              folder: Self.folderSesuaiJenis(nama: nama, folderPilihan: folder),
                               berkasRelatif: relatif, assetID: assetID, hash: hash,
                               sinkron: sinkron ? true : nil))
         simpanAntrean()
@@ -405,11 +443,20 @@ final class Store: ObservableObject {
         sedangUnggah = true
         defer { sedangUnggah = false }
         let tele = Telegram(token: token)
-        for job in jobs where !job.selesai && !job.gagal {
-            // Pekerjaan Auto Sync tunduk Jeda + Wi-Fi saja; unggahan
-            // manual Bos tetap jalan.
-            if job.sinkron == true && !bolehSinkronSekarang { continue }
+        // Ulangi sampai tidak ada yang menunggu: pekerjaan yang baru
+        // dicoba lagi otomatis selagi antrean jalan ikut terproses.
+        while true {
+            let menunggu = jobs.filter {
+                !$0.selesai && !$0.gagal
+                    && !($0.sinkron == true && !bolehSinkronSekarang)
+            }
+            guard let job = menunggu.first else { break }
             await unggahSatu(jobId: job.id, tele: tele)
+            // unggahSatu yang gagal menandai job-nya gagal, jadi
+            // putaran ini selalu maju dan tidak berputar selamanya.
+            if let i = indeksJob(job.id), !jobs[i].selesai, !jobs[i].gagal {
+                break
+            }
         }
     }
 
@@ -453,13 +500,7 @@ final class Store: ObservableObject {
             }
             selesaikanJob(jobId: jobId)
         } catch {
-            if let i = indeksJob(jobId), !jobs[i].gagal {
-                jobs[i].status = "Gagal: \(error.localizedDescription)"
-                jobs[i].gagal = true
-                simpanAntrean()
-                kabariTransfer(judul: "Unggahan TeleAwan gagal",
-                               isi: "\(job.name): \(error.localizedDescription)")
-            }
+            if let i = indeksJob(jobId) { tandaiJobGagal(i, error) }
         }
     }
 
@@ -478,6 +519,7 @@ final class Store: ObservableObject {
             simpan()
         }
         jobs[i].progress = 1
+        jobs[i].percobaan = 0
         jobs[i].status = "Terverifikasi di Telegram ✓"
         jobs[i].selesai = true
         simpanAntrean()
@@ -555,13 +597,40 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Batas coba lagi otomatis untuk unggahan merah.
+    static let maksPercobaanOtomatis = 5
+
     private func tandaiJobGagal(_ i: Int, _ error: Error) {
         guard !jobs[i].gagal, !jobs[i].selesai else { return }
-        jobs[i].status = "Gagal: \(error.localizedDescription)"
+        let percobaan = (jobs[i].percobaan ?? 0) + 1
+        jobs[i].percobaan = percobaan
         jobs[i].gagal = true
-        simpanAntrean()
-        kabariTransfer(judul: "Unggahan TeleAwan gagal",
-                       isi: "\(jobs[i].name): \(error.localizedDescription)")
+        if percobaan < Self.maksPercobaanOtomatis {
+            // Merah tapi belum menyerah: coba lagi otomatis dengan
+            // jeda membesar, Bos tidak perlu ketuk Coba lagi.
+            let jeda = [15, 30, 60, 120][min(percobaan - 1, 3)]
+            jobs[i].status = "Gagal, coba lagi otomatis dalam \(jeda) detik "
+                + "(percobaan \(percobaan)/\(Self.maksPercobaanOtomatis)): "
+                + error.localizedDescription
+            simpanAntrean()
+            jadwalCobaLagiOtomatis(jobId: jobs[i].id, jedaDetik: jeda)
+        } else {
+            jobs[i].status = "Gagal: \(error.localizedDescription)"
+            simpanAntrean()
+            kabariTransfer(judul: "Unggahan TeleAwan gagal",
+                           isi: "\(jobs[i].name): \(error.localizedDescription) "
+                               + "Sudah dicoba otomatis \(percobaan) kali, "
+                               + "ketuk Coba lagi untuk mencoba lagi.")
+        }
+    }
+
+    private func jadwalCobaLagiOtomatis(jobId: UUID, jedaDetik: Int) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(jedaDetik) * 1_000_000_000)
+            guard let i = indeksJob(jobId), jobs[i].gagal, !jobs[i].selesai,
+                  (jobs[i].percobaan ?? 0) < Self.maksPercobaanOtomatis else { return }
+            await cobaLagi(jobId: jobId)
+        }
     }
 
     private func pecah(url: URL, nama: String, jobId: UUID) throws -> [(url: URL, nama: String, size: Int64)] {
@@ -599,8 +668,12 @@ final class Store: ObservableObject {
 
     func cobaLagi(jobId: UUID) async {
         if let i = jobs.firstIndex(where: { $0.id == jobId }) {
+            // Ketukan manual Bos sesudah batas otomatis habis memberi
+            // jatah percobaan baru.
+            if (jobs[i].percobaan ?? 0) >= Self.maksPercobaanOtomatis {
+                jobs[i].percobaan = 0
+            }
             jobs[i].gagal = false
-            jobs[i].progress = 0
             jobs[i].status = "Mengantre"
             simpanAntrean()
         }

@@ -17,8 +17,26 @@ targets:
       properties:
         CFBundleDevelopmentRegion: id
         CFBundleDisplayName: TeleAwan
-        CFBundleShortVersionString: "1.4.0"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "1.4.1"
+        CFBundleVersion: "9"
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconName: AppIcon
+            CFBundleIconFiles:
+              - AppIcon20x20
+              - AppIcon29x29
+              - AppIcon40x40
+              - AppIcon60x60
+        CFBundleIcons~ipad:
+          CFBundlePrimaryIcon:
+            CFBundleIconName: AppIcon
+            CFBundleIconFiles:
+              - AppIcon20x20
+              - AppIcon29x29
+              - AppIcon40x40
+              - AppIcon60x60
+              - AppIcon76x76
+              - AppIcon83.5x83.5
         UILaunchScreen:
           UIColorName: LaunchBackground
         ITSAppUsesNonExemptEncryption: false
@@ -44,8 +62,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cimma.teleawan
-        MARKETING_VERSION: "1.4.0"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "1.4.1"
+        CURRENT_PROJECT_VERSION: "9"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

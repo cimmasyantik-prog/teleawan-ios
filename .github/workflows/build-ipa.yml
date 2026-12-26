@@ -24,9 +24,14 @@ jobs:
           ls -lh "$APP"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP/Info.plist"
           ls "$APP" | grep -i "^AppIcon" || { echo "AppIcon files tidak ada di app"; exit 1; }
-          for f in AppIcon20x20@2x.png AppIcon20x20@3x.png AppIcon29x29@3x.png AppIcon40x40@3x.png AppIcon60x60@3x.png; do
-            test -f "$APP/$f" || { echo "Ikon lepas $f tidak ada di app (ikon notifikasi bisa grid)"; exit 1; }
+          # Ikon resmi hanya dari asset catalog (AppIcon.appiconset).
+          # Berkas ikon lepas duplikat di sumber pernah bentrok dengan
+          # hasil asset catalog dan ikon notifikasi tampil grid kosong.
+          for f in AppIcon20x20@2x.png AppIcon20x20@3x.png AppIcon29x29@2x.png AppIcon29x29@3x.png AppIcon40x40@2x.png AppIcon40x40@3x.png AppIcon60x60@2x.png AppIcon60x60@3x.png; do
+            test -f "$APP/$f" || { echo "Ikon $f tidak ada di app (ikon notifikasi bisa grid)"; exit 1; }
           done
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles" "$APP/Info.plist" | grep -q AppIcon20x20 || { echo "CFBundleIconFiles tidak memuat AppIcon20x20 (ikon notifikasi)"; exit 1; }
+          strings "$APP/Assets.car" | grep -q AppIcon || { echo "AppIcon tidak ada di Assets.car"; exit 1; }
           /usr/libexec/PlistBuddy -c "Print :BGTaskSchedulerPermittedIdentifiers" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
