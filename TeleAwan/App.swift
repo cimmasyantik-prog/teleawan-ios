@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 import PhotosUI
 import Photos
 import UniformTypeIdentifiers
@@ -6,10 +7,18 @@ import UniformTypeIdentifiers
 @main
 struct TeleAwanApp: App {
     @StateObject var store = Store()
+    @Environment(\.scenePhase) var fase
+    init() {
+        UNUserNotificationCenter.current().delegate = DelegateNotifikasi.bersama
+    }
     var body: some Scene {
         WindowGroup {
             ContentView().environmentObject(store)
                 .preferredColorScheme(.dark)
+                .onAppear { PengingatSign.mintaIzinDanJadwalkan() }
+                .onChange(of: fase) { _, f in
+                    if f == .active { PengingatSign.catatDanJadwalkan() }
+                }
         }
     }
 }
@@ -20,6 +29,7 @@ let gradasi = LinearGradient(colors: [Color(red: 0.04, green: 0.09, blue: 0.18),
 let biruTele = Color(red: 0.13, green: 0.62, blue: 0.85)
 
 struct ContentView: View {
+    @State private var tampilTutorialSign = false
     var body: some View {
         TabView {
             BerandaView()
@@ -30,6 +40,11 @@ struct ContentView: View {
                 .tabItem { Label("Atur", systemImage: "gearshape.fill") }
         }
         .tint(biruTele)
+        .sheet(isPresented: $tampilTutorialSign) { TutorialSignView() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: PengingatSign.namaBukaTutorial)) { _ in
+            tampilTutorialSign = true
+        }
     }
 }
 
@@ -66,6 +81,9 @@ struct BerandaView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         kartuStatistik
+                        if PengingatSign.sisaHari <= 2 {
+                            KartuSignUlang()
+                        }
                         if !store.siap {
                             kartuBelumSiap
                         }
@@ -102,8 +120,11 @@ struct BerandaView: View {
     var kartuStatistik: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: "paperplane.circle.fill")
-                    .font(.system(size: 44)).foregroundStyle(biruTele)
+                Image("LogoTeleAwan")
+                    .resizable().scaledToFit()
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .shadow(color: biruTele.opacity(0.45), radius: 10, y: 4)
                 VStack(alignment: .leading) {
                     Text("Penyimpanan Telegram ta'")
                         .font(.headline)
@@ -567,6 +588,7 @@ struct AturView: View {
                         }
                         .padding()
                         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                        KartuSignUlang()
                         Text("Token hanya tersimpan di Keychain iPhone ini, tidak dikirim ke mana-mana selain api.telegram.org. File Bos masuk ke chat bot/channel pribadi ta' sendiri di Telegram.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
