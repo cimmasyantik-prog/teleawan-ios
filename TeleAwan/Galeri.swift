@@ -118,6 +118,19 @@ extension Store {
 }
 
 /// Satu ubin galeri: thumbnail penuh kotak, lencana video/lega, nama.
+
+/// Suara video wajib bunyi walau saklar senyap iPhone menyala:
+/// kategori .playback memang mengabaikan saklar senyap, asal sesi
+/// audio diaktifkan SEBELUM pemutar jalan dan pemutar tidak dimute.
+/// Dipanggil di semua jalur putar (lokal, streaming, selesai unduh).
+func aktifkanSuaraVideo(_ pemutar: AVPlayer? = nil) {
+    let sesi = AVAudioSession.sharedInstance()
+    try? sesi.setCategory(.playback, mode: .moviePlayback, options: [])
+    try? sesi.setActive(true, options: [])
+    pemutar?.isMuted = false
+    pemutar?.volume = 1
+}
+
 struct UbinGaleri: View {
     @EnvironmentObject var store: Store
     let file: StoredFile
@@ -317,6 +330,7 @@ struct PratinjauView: View {
         item.preferredForwardBufferDuration = 5
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
+        aktifkanSuaraVideo(p)
         pemutar = p
         p.play()
     }
@@ -330,8 +344,7 @@ struct PratinjauView: View {
     func siapkanPemutar() async {
         await store.siapkanThumbnail(segar)
         guard segar.isVideo else { return }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        aktifkanSuaraVideo()
         if let hasil = store.urlHasilUnduhan(segar) {
             kabarVideo = "Diputar dari salinan yang sudah ada di iPhone."
             putar(url: hasil)
@@ -353,8 +366,15 @@ struct PratinjauView: View {
         let mesin = PemutarStreaming(file: segar, token: store.token)
         streaming = mesin
         let p = mesin.buatPemutar()
+        aktifkanSuaraVideo(p)
         pemutar = p
         p.play()
+        // Tegaskan lagi sesudah item siap: sesi audio yang sempat
+        // diambil aplikasi lain tidak membisukan streaming ini.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if pemutar === p { aktifkanSuaraVideo(p) }
+        }
         // Bila streaming ternyata gagal (jaringan/token), katakan
         // jujur dan tawarkan unduh latar — tidak diam membeku.
         Task { @MainActor in

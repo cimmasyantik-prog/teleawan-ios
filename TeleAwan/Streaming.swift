@@ -57,6 +57,8 @@ final class PemutarStreaming: NSObject, AVAssetResourceLoaderDelegate, @unchecke
         item.preferredForwardBufferDuration = 8
         let pemutar = AVPlayer(playerItem: item)
         pemutar.automaticallyWaitsToMinimizeStalling = true
+        pemutar.isMuted = false
+        pemutar.volume = 1
         return pemutar
     }
 

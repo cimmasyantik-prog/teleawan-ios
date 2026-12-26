@@ -44,6 +44,7 @@ targets:
         NSPhotoLibraryUsageDescription: Foto dan video untuk diunggah ke Telegram pribadi ta', dan dihapus dari iPhone sesudah terunggah terverifikasi bila Bos mau.
         NSPhotoLibraryAddUsageDescription: Menyimpan kembali file dari Telegram ke Foto.
         UIBackgroundModes:
+          - audio
           - fetch
           - processing
         BGTaskSchedulerPermittedIdentifiers:
