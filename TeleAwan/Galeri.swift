@@ -176,6 +176,8 @@ struct PratinjauView: View {
     @State private var skala: CGFloat = 1
     @State private var skalaTerakhir: CGFloat = 1
     @State private var pemutar: AVPlayer?
+    @State private var memuatVideo = false
+    @State private var kabarVideo: String?
 
     var segar: StoredFile { store.files.first(where: { $0.id == file.id }) ?? file }
 
@@ -209,6 +211,15 @@ struct PratinjauView: View {
             }
             .task { await siapkanPemutar() }
             .onDisappear { pemutar?.pause() }
+            .onChange(of: store.unduhan[segar.id]?.selesai) { _, selesai in
+                // Video banyak bagian: begitu unduhan latar selesai,
+                // langsung diputar di sini tanpa Bos menekan apa pun.
+                if selesai == true, segar.isVideo, pemutar == nil,
+                   let hasil = store.urlHasilUnduhan(segar) {
+                    kabarVideo = nil
+                    putar(url: hasil)
+                }
+            }
         }
         .preferredColorScheme(.dark)
     }
@@ -217,6 +228,13 @@ struct PratinjauView: View {
         if segar.isVideo, let pemutar {
             VideoPlayer(player: pemutar)
                 .ignoresSafeArea(edges: .horizontal)
+        } else if segar.isVideo, memuatVideo {
+            VStack(spacing: 14) {
+                ProgressView().tint(.white).scaleEffect(1.4)
+                Text(kabarVideo ?? "Memuat video langsung dari Telegram…")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding(.horizontal, 32)
+            }
         } else if let hasil = store.urlHasilUnduhan(segar), segar.isImage,
                   let gambar = UIImage(contentsOfFile: hasil.path) {
             Image(uiImage: gambar)
@@ -236,7 +254,7 @@ struct PratinjauView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal)
                 Text(segar.isVideo
-                     ? "Videonya ada di Telegram. Unduh dulu di latar untuk memutar dan membagikannya."
+                     ? (kabarVideo ?? "Menyiapkan putaran langsung dari Telegram…")
                      : "Ini thumbnail-nya. Unduh dulu di latar untuk ukuran penuh dan membagikannya.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).padding(.horizontal, 32)
@@ -289,11 +307,46 @@ struct PratinjauView: View {
         .background(.black.opacity(0.55))
     }
 
+    func putar(url: URL) {
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 5
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
+        pemutar = p
+        p.play()
+    }
+
+    /// Video langsung diputar di aplikasi: salinan lokal bila ada,
+    /// kalau tidak streaming langsung dari Telegram (satu bagian,
+    /// tanpa unduh penuh dulu). Video besar banyak bagian diunduh
+    /// di latar lalu otomatis diputar begitu utuh.
     func siapkanPemutar() async {
         await store.siapkanThumbnail(segar)
-        if segar.isVideo, let hasil = store.urlHasilUnduhan(segar) {
-            pemutar = AVPlayer(url: hasil)
+        guard segar.isVideo else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if let hasil = store.urlHasilUnduhan(segar) {
+            putar(url: hasil)
+            return
         }
+        if segar.parts.count == 1, let part = segar.parts.first, !store.token.isEmpty {
+            memuatVideo = true
+            kabarVideo = "Memutar langsung dari Telegram, tanpa unduh penuh dulu…"
+            do {
+                let url = try await Telegram(token: store.token)
+                    .urlUnduhBagian(fileId: part.fileId)
+                memuatVideo = false
+                kabarVideo = nil
+                putar(url: url)
+            } catch {
+                memuatVideo = false
+                kabarVideo = "Streaming langsung gagal (\(error.localizedDescription)). Mengunduh di latar, video otomatis diputar begitu selesai."
+                store.mulaiUnduhLatar(segar)
+            }
+            return
+        }
+        kabarVideo = "Video besar \(segar.parts.count) bagian: mengunduh di latar, otomatis diputar di sini begitu utuh. Boleh tutup aplikasi, progresnya di bawah."
+        store.mulaiUnduhLatar(segar)
     }
 
     func bagikan() async {

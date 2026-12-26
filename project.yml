@@ -17,8 +17,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: id
         CFBundleDisplayName: TeleAwan
-        CFBundleShortVersionString: "1.3.1"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "1.3.2"
+        CFBundleVersion: "6"
         UILaunchScreen:
           UIColorName: LaunchBackground
         ITSAppUsesNonExemptEncryption: false
@@ -39,8 +39,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cimma.teleawan
-        MARKETING_VERSION: "1.3.1"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.3.2"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
