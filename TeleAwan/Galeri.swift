@@ -135,10 +135,13 @@ struct UbinGaleri: View {
     @EnvironmentObject var store: Store
     let file: StoredFile
     var body: some View {
+        GeometryReader { geo in
         ZStack(alignment: .bottomLeading) {
             if let gambar = UIImage(contentsOfFile: Thumbnail.url(untuk: file.id).path) {
                 Image(uiImage: gambar)
                     .resizable().scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.width)
+                    .clipped()
             } else {
                 ZStack {
                     Color.white.opacity(0.07)
@@ -171,8 +174,11 @@ struct UbinGaleri: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             }
         }
-        .aspectRatio(1, contentMode: .fit)
+        .frame(width: geo.size.width, height: geo.size.width)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .clipped()
+        }
+        .aspectRatio(1, contentMode: .fit)
         .task { await store.siapkanThumbnail(file) }
     }
 }

@@ -289,10 +289,38 @@ final class Store: ObservableObject {
     var siap: Bool { !token.isEmpty && !chatId.isEmpty }
     var totalTersimpan: Int64 { files.reduce(0) { $0 + $1.size } }
     var totalDilegakan: Int64 { files.filter { $0.freed }.reduce(0) { $0 + $1.size } }
-    var sisaRuangIPhone: Int64 {
+    @Published var sisaRuangIPhone: Int64 = 0
+    @Published var terakhirSegar: Date = Date()
+    func hitungSisaRuang() {
         let url = URL(fileURLWithPath: NSHomeDirectory())
         let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return v?.volumeAvailableCapacityForImportantUsage ?? 0
+        sisaRuangIPhone = v?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+    /// Auto refresh pembaruan data: dipanggil berkala, saat aplikasi
+    /// aktif, saat ganti tab, dan tarik-untuk-segar. Memastikan tiap
+    /// unggahan terverifikasi tercatat di daftar file (statistik
+    /// Beranda, File Saya, antrean selalu sinkron), lalu menerbitkan
+    /// ulang semua data ke semua layar.
+    func segarkanData() {
+        hitungSisaRuang()
+        var berubah = false
+        for job in jobs where job.selesai && !job.partsSelesai.isEmpty {
+            let urut = job.partsSelesai.sorted { $0.index < $1.index }
+            let idBagian = Set(urut.map(\.fileId))
+            if !files.contains(where: { Set($0.parts.map(\.fileId)) == idBagian }) {
+                let tersimpan = StoredFile(name: job.name, size: job.size,
+                                           folder: job.folder, date: Date(),
+                                           parts: urut, assetID: job.assetID,
+                                           hash: job.hash)
+                files.insert(tersimpan, at: 0)
+                Thumbnail.pindah(dari: job.id, ke: tersimpan.id)
+                berubah = true
+            }
+        }
+        files.sort { $0.date > $1.date }
+        if berubah { simpan() }
+        terakhirSegar = Date()
+        objectWillChange.send()
     }
 
     private var berkasIndex: URL {
@@ -302,6 +330,7 @@ final class Store: ObservableObject {
 
     init() {
         muat()
+        hitungSisaRuang()
         muatAntrean()
         muatUnduhan()
         TransferLatar.bersama.onSelesai = { [weak self] kunciTugas, hasil in
@@ -510,7 +539,8 @@ final class Store: ObservableObject {
         let job = jobs[i]
         let urut = job.partsSelesai.sorted { $0.index < $1.index }
         guard !urut.isEmpty else { return }
-        if !files.contains(where: { $0.name == job.name && $0.date.timeIntervalSinceNow > -60 && $0.parts.count == urut.count }) {
+        let idBagian = Set(urut.map(\.fileId))
+        if !files.contains(where: { Set($0.parts.map(\.fileId)) == idBagian }) {
             let tersimpan = StoredFile(name: job.name, size: job.size, folder: job.folder,
                                        date: Date(), parts: urut, assetID: job.assetID,
                                        hash: job.hash)
@@ -524,6 +554,7 @@ final class Store: ObservableObject {
         jobs[i].selesai = true
         simpanAntrean()
         try? FileManager.default.removeItem(at: job.localURL)
+        segarkanData()
         kabariTransfer(judul: "Unggahan TeleAwan selesai",
                        isi: "\(job.name) (\(formatBytes(job.size))) sudah aman di Telegram.")
     }

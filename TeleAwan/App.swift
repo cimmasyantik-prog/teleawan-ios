@@ -29,9 +29,16 @@ struct TeleAwanApp: App {
         WindowGroup {
             ContentView().environmentObject(store)
                 .preferredColorScheme(.dark)
-                .onAppear { PengingatSign.mintaIzinDanJadwalkan() }
+                .onAppear { PengingatSign.mintaIzinDanJadwalkan(); store.segarkanData() }
+                .task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        store.segarkanData()
+                    }
+                }
                 .onChange(of: fase) { _, f in
                     if f == .active {
+                        store.segarkanData()
                         PengingatSign.catatDanJadwalkan()
                         if store.sinkronAktif && !store.sinkronJeda {
                             Task { @MainActor in await store.pindaiSinkron() }
@@ -127,7 +134,9 @@ struct BerandaView: View {
                     }
                     .padding()
                 }
+                .refreshable { store.segarkanData() }
             }
+            .onAppear { store.segarkanData() }
             .navigationTitle("TeleAwan")
             .toolbarColorScheme(.dark, for: .navigationBar)
         }
@@ -433,7 +442,7 @@ struct BerandaView: View {
                                          size: ukuranBerkas(movie.url)))
             } else if let data = try? await item.loadTransferable(type: Data.self) {
                 let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                let nama = namaAsli(assetID: assetID) ?? "Foto-\(Int(Date().timeIntervalSince1970)).\(ext)"
+                let nama = namaAsli(assetID: assetID) ?? "Foto-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).\(ext)"
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent(UUID().uuidString + "-" + nama)
                 try? data.write(to: url)
@@ -549,6 +558,7 @@ struct FileView: View {
                 }
                 .padding(.top, 8)
             }
+            .onAppear { store.segarkanData() }
             .navigationTitle("File Saya")
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
