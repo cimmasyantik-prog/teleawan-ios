@@ -4,8 +4,21 @@ import PhotosUI
 import Photos
 import UniformTypeIdentifiers
 
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        // iOS membangunkan aplikasi saat transfer latar selesai:
+        // sentuh sesi latarnya supaya delegate menerima semua event,
+        // completion handler dipanggil di urlSessionDidFinishEvents.
+        TransferLatar.bersama.penutupEventLatar = completionHandler
+        _ = TransferLatar.bersama.sesi
+    }
+}
+
 @main
 struct TeleAwanApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject var store = Store()
     @Environment(\.scenePhase) var fase
     init() {
@@ -215,7 +228,7 @@ struct BerandaView: View {
                     Text("Menyiapkan file…").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Text("File besar otomatis dipecah per 19 MB supaya bisa diunduh balik utuh. Sesudah terverifikasi di Telegram, Bos bisa hapus aslinya dari iPhone di tab File Saya.")
+            Text("File besar otomatis dipecah per 19 MB supaya bisa diunduh balik utuh. Unggah dan unduh jalan di latar belakang: aplikasi boleh ditutup/dilatar, tetap berproses dan ada notifikasi kalau selesai atau gagal. Catatan iOS: kalau aplikasi digeser-buang dari multitasking, transfer berhenti dan lanjut otomatis saat aplikasi dibuka lagi. Sesudah terverifikasi di Telegram, Bos bisa hapus aslinya dari iPhone di tab File Saya.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding()
@@ -395,7 +408,6 @@ struct DetailView: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
     let file: StoredFile
-    @State private var progresUnduh: Double?
     @State private var berkasUnduhan: URL?
     @State private var tampilBagikan = false
     @State private var kabar: String?
@@ -423,21 +435,36 @@ struct DetailView: View {
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                         }
-                        if let p = progresUnduh {
+                        if let u = store.unduhan[segar.id], !u.selesai {
                             VStack(alignment: .leading, spacing: 4) {
-                                ProgressView(value: p).tint(biruTele)
-                                Text("Mengunduh dari Telegram… \(Int(p * 100))%")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                ProgressView(value: u.progres)
+                                    .tint(u.gagal ? .red : biruTele)
+                                Text(u.gagal ? u.status
+                                     : "\(u.status) — \(Int(u.progres * 100))%. Boleh tutup aplikasi, tetap berproses dan ada notifikasi kalau selesai.")
+                                    .font(.caption)
+                                    .foregroundStyle(u.gagal ? .red : .secondary)
                             }
                         }
+                        if let hasil = store.urlHasilUnduhan(segar) {
+                            Button {
+                                berkasUnduhan = hasil
+                                tampilBagikan = true
+                            } label: {
+                                Label("Simpan / Bagikan hasil unduhan", systemImage: "square.and.arrow.up.fill")
+                                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            }
+                            .buttonStyle(.borderedProminent).tint(.green)
+                        }
                         Button {
-                            Task { await unduh() }
+                            store.mulaiUnduhLatar(segar)
                         } label: {
-                            Label("Unduh kembali", systemImage: "arrow.down.circle.fill")
+                            Label(store.unduhan[segar.id]?.gagal == true
+                                  ? "Coba unduh lagi di latar" : "Unduh kembali di latar",
+                                  systemImage: "arrow.down.circle.fill")
                                 .frame(maxWidth: .infinity).padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent).tint(biruTele)
-                        .disabled(progresUnduh != nil)
+                        .disabled(store.unduhan[segar.id].map { !$0.selesai && !$0.gagal } ?? false)
 
                         if segar.assetID != nil && !segar.freed {
                             Button(role: .destructive) {
@@ -508,20 +535,6 @@ struct DetailView: View {
         }
     }
 
-    func unduh() async {
-        progresUnduh = 0
-        do {
-            let url = try await store.unduh(segar) { p in
-                Task { @MainActor in progresUnduh = p }
-            }
-            berkasUnduhan = url
-            progresUnduh = nil
-            tampilBagikan = true
-        } catch {
-            progresUnduh = nil
-            kabar = "Unduh gagal: \(error.localizedDescription)"
-        }
-    }
 }
 
 struct BagikanView: UIViewControllerRepresentable {

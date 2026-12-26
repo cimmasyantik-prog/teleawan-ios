@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Security
 import Photos
 import UniformTypeIdentifiers
@@ -33,17 +34,35 @@ struct StoredFile: Codable, Identifiable {
     var icon: String { isImage ? "photo.fill" : (isVideo ? "video.fill" : "doc.fill") }
 }
 
-struct UploadJob: Identifiable {
+struct UploadJob: Codable, Identifiable {
     var id = UUID()
     var name: String
     var size: Int64
     var folder: String
-    var localURL: URL
+    /// Nama berkas salinan di folder antrean persisten aplikasi.
+    var berkasRelatif: String
     var assetID: String?
+    /// Bagian yang sudah terverifikasi file_id-nya di Telegram;
+    /// unggahan dilanjutkan dari bagian berikutnya, tidak mengulang.
+    var partsSelesai: [Part] = []
     var progress: Double = 0
     var status: String = "Mengantre"
     var gagal: Bool = false
     var selesai: Bool = false
+    var localURL: URL { FolderAplikasi.antrean.appendingPathComponent(berkasRelatif) }
+}
+
+/// Keadaan unduhan latar satu file, tersimpan di disk.
+struct UnduhanJob: Codable, Identifiable {
+    var id: UUID          // id StoredFile
+    var name: String
+    var partsTotal: Int
+    var bagianSelesai: [Int] = []
+    var selesai: Bool = false
+    var gagal: Bool = false
+    var status: String = "Mengantre unduh di latar"
+    var progres: Double = 0
+    var berkasHasil: String?   // nama berkas utuh di folder unduhan
 }
 
 func formatBytes(_ b: Int64) -> String {
@@ -146,20 +165,20 @@ struct Telegram {
         return nil
     }
 
-    func kirimDokumen(chatId: String, fileURL: URL, namaTampil: String, caption: String,
-                      onProgress: @escaping (Double) -> Void) async throws -> (fileId: String, messageId: Int) {
+    /// Bangun permintaan + badan multipart di berkas persisten, siap
+    /// dikirim lewat sesi latar (TransferLatar).
+    func buatPermintaanUnggah(chatId: String, fileURL: URL, namaTampil: String,
+                              caption: String, namaBody: String) throws -> (URLRequest, URL) {
         let boundary = "TeleAwan-\(UUID().uuidString)"
         var req = URLRequest(url: URL(string: "\(base)/sendDocument")!)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 3600
-
-        // Badan multipart ditulis ke berkas supaya bisa streaming + progres.
-        let bodyURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("body-\(UUID().uuidString).bin")
+        let bodyURL = FolderAplikasi.antrean.appendingPathComponent(namaBody)
+        try? FileManager.default.removeItem(at: bodyURL)
         FileManager.default.createFile(atPath: bodyURL.path, contents: nil)
         let fh = try FileHandle(forWritingTo: bodyURL)
-        func tulis(_ s: String) { fh.write(Data(s.utf8)) }
+        func tulis(_ t: String) { fh.write(Data(t.utf8)) }
         tulis("--\(boundary)\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n\(chatId)\r\n")
         tulis("--\(boundary)\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n\(caption)\r\n")
         tulis("--\(boundary)\r\nContent-Disposition: form-data; name=\"document\"; filename=\"\(namaTampil)\"\r\n")
@@ -173,16 +192,11 @@ struct Telegram {
         try? sumber.close()
         tulis("\r\n--\(boundary)--\r\n")
         try? fh.close()
-        defer { try? FileManager.default.removeItem(at: bodyURL) }
+        return (req, bodyURL)
+    }
 
-        let delegate = UploadDelegate()
-        delegate.onProgress = onProgress
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        let data: Data = try await withCheckedThrowingContinuation { cont in
-            delegate.continuation = cont
-            session.uploadTask(with: req, fromFile: bodyURL).resume()
-        }
-        session.finishTasksAndInvalidate()
+    /// Baca file_id + message_id dari jawaban sendDocument.
+    func parseHasilUnggah(_ data: Data) throws -> (fileId: String, messageId: Int) {
         let obj = try json(data)
         let result = obj["result"] as? [String: Any] ?? [:]
         let doc = result["document"] as? [String: Any] ?? [:]
@@ -193,7 +207,8 @@ struct Telegram {
         return (fileId, messageId)
     }
 
-    func unduhBagian(fileId: String) async throws -> Data {
+    /// URL unduh langsung satu bagian (getFile), untuk sesi latar.
+    func urlUnduhBagian(fileId: String) async throws -> URL {
         var comps = URLComponents(string: "\(base)/getFile")!
         comps.queryItems = [URLQueryItem(name: "file_id", value: fileId)]
         let (data, _) = try await URLSession.shared.data(from: comps.url!)
@@ -202,10 +217,9 @@ struct Telegram {
         guard let path = result["file_path"] as? String else {
             throw TeleError.pesan("file_path tidak ada dari Telegram")
         }
-        let url = URL(string: "https://api.telegram.org/file/bot\(token)/\(path)")!
-        let (isi, _) = try await URLSession.shared.data(from: url)
-        return isi
+        return URL(string: "https://api.telegram.org/file/bot\(token)/\(path)")!
     }
+
 }
 
 // MARK: - Toko data
@@ -220,6 +234,8 @@ final class Store: ObservableObject {
     @Published var namaBot: String = UserDefaults.standard.string(forKey: "namaBot") ?? ""
     @Published var sedangUnggah = false
     @Published var pesan: String?
+    @Published var unduhan: [UUID: UnduhanJob] = [:]
+    private var penunggu: [String: CheckedContinuation<Result<Data, Error>, Never>] = [:]
 
     /// Bot API: unggah maks 50 MB, unduh maks 20 MB. Potongan 19 MB supaya bisa diunduh balik.
     let ukuranPotongan: Int64 = 19_000_000
@@ -238,7 +254,23 @@ final class Store: ObservableObject {
             .appendingPathComponent("teleawan-index.json")
     }
 
-    init() { muat() }
+    init() {
+        muat()
+        muatAntrean()
+        muatUnduhan()
+        TransferLatar.bersama.onSelesai = { [weak self] kunciTugas, hasil in
+            Task { @MainActor in self?.tanganiSelesai(kunciTugas: kunciTugas, hasil: hasil) }
+        }
+        TransferLatar.bersama.onProgres = { [weak self] kunciTugas, p in
+            Task { @MainActor in self?.tanganiProgres(kunciTugas: kunciTugas, p: p) }
+        }
+        // Lanjutkan antrean/unduhan yang tertinggal (aplikasi sempat
+        // ditutup/dihentikan sistem) begitu aplikasi dibuka lagi.
+        Task { @MainActor in
+            await self.lanjutkanUnduhan()
+            await self.jalankanAntrean()
+        }
+    }
 
     func muat() {
         guard let data = try? Data(contentsOf: berkasIndex),
@@ -261,6 +293,35 @@ final class Store: ObservableObject {
         }
     }
 
+    private var berkasAntrean: URL {
+        FolderAplikasi.dokumen.appendingPathComponent("teleawan-antrean.json")
+    }
+    private var berkasUnduhan: URL {
+        FolderAplikasi.dokumen.appendingPathComponent("teleawan-unduhan.json")
+    }
+    func simpanAntrean() {
+        if let d = try? JSONEncoder().encode(jobs) {
+            try? d.write(to: berkasAntrean, options: .atomic)
+        }
+    }
+    func muatAntrean() {
+        if let d = try? Data(contentsOf: berkasAntrean),
+           let daftar = try? JSONDecoder().decode([UploadJob].self, from: d) {
+            jobs = daftar
+        }
+    }
+    func simpanUnduhan() {
+        if let d = try? JSONEncoder().encode(Array(unduhan.values)) {
+            try? d.write(to: berkasUnduhan, options: .atomic)
+        }
+    }
+    func muatUnduhan() {
+        if let d = try? Data(contentsOf: berkasUnduhan),
+           let daftar = try? JSONDecoder().decode([UnduhanJob].self, from: d) {
+            unduhan = Dictionary(uniqueKeysWithValues: daftar.map { ($0.id, $0) })
+        }
+    }
+
     func simpanPengaturan() {
         Keychain.simpan(token.trimmingCharacters(in: .whitespacesAndNewlines), kunci: "tokenBot")
         token = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -279,7 +340,16 @@ final class Store: ObservableObject {
 
     func antre(url: URL, nama: String, folder: String, assetID: String?) {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        jobs.append(UploadJob(name: nama, size: size, folder: folder, localURL: url, assetID: assetID))
+        // Salin ke folder antrean persisten: unggahan latar tetap jalan
+        // walau aplikasi ditutup, berkas sementara tidak bisa diandalkan.
+        let id = UUID()
+        let relatif = "\(id.uuidString)-\(nama)"
+        let tujuan = FolderAplikasi.antrean.appendingPathComponent(relatif)
+        try? FileManager.default.removeItem(at: tujuan)
+        try? FileManager.default.copyItem(at: url, to: tujuan)
+        jobs.append(UploadJob(id: id, name: nama, size: size, folder: folder,
+                              berkasRelatif: relatif, assetID: assetID))
+        simpanAntrean()
     }
 
     func jalankanAntrean() async {
@@ -287,54 +357,160 @@ final class Store: ObservableObject {
         sedangUnggah = true
         defer { sedangUnggah = false }
         let tele = Telegram(token: token)
-        for i in jobs.indices where !jobs[i].selesai && !jobs[i].gagal {
-            await unggahSatu(index: i, tele: tele)
+        for job in jobs where !job.selesai && !job.gagal {
+            await unggahSatu(jobId: job.id, tele: tele)
         }
     }
 
-    private func unggahSatu(index i: Int, tele: Telegram) async {
-        let job = jobs[i]
+    private func indeksJob(_ id: UUID) -> Int? { jobs.firstIndex(where: { $0.id == id }) }
+
+    private func unggahSatu(jobId: UUID, tele: Telegram) async {
+        guard let i0 = indeksJob(jobId) else { return }
+        let job = jobs[i0]
         do {
-            jobs[i].status = "Menyiapkan"
-            let potongan = try pecah(url: job.localURL, nama: job.name)
-            var parts: [Part] = []
-            let total = Double(job.size)
-            var terkirim: Int64 = 0
+            jobs[i0].status = "Menyiapkan"
+            simpanAntrean()
+            let potongan = try pecah(url: job.localURL, nama: job.name, jobId: job.id)
+            let aktif = await TransferLatar.bersama.kunciTugasAktif()
             for (n, potong) in potongan.enumerated() {
+                guard let i = indeksJob(jobId) else { return }
+                if jobs[i].partsSelesai.contains(where: { $0.index == n }) { continue }
                 let label = potongan.count > 1 ? " (bagian \(n + 1)/\(potongan.count))" : ""
-                jobs[i].status = "Mengunggah\(label)"
-                let caption = "📁 \(job.folder)\n\(job.name)\(label)\nTeleAwan"
-                let dasar = terkirim
-                let hasil = try await tele.kirimDokumen(
-                    chatId: chatId, fileURL: potong.url, namaTampil: potong.nama,
-                    caption: caption
-                ) { [weak self] p in
-                    Task { @MainActor in
-                        guard let self, i < self.jobs.count else { return }
-                        self.jobs[i].progress = total > 0
-                            ? min(1, (Double(dasar) + p * Double(potong.size)) / total) : p
+                jobs[i].status = "Mengunggah di latar\(label)"
+                simpanAntrean()
+                let kunciTugas = "unggah|\(job.id.uuidString)|\(n)"
+                let hasil: Result<Data, Error> = await withCheckedContinuation { cont in
+                    penunggu[kunciTugas] = cont
+                    if !aktif.contains(kunciTugas) {
+                        do {
+                            let caption = "📁 \(job.folder)\n\(job.name)\(label)\nTeleAwan"
+                            let (req, bodyURL) = try tele.buatPermintaanUnggah(
+                                chatId: chatId, fileURL: potong.url, namaTampil: potong.nama,
+                                caption: caption,
+                                namaBody: "body-\(job.id.uuidString)-\(n).bin")
+                            TransferLatar.bersama.unggah(request: req, bodyURL: bodyURL,
+                                                         kunciTugas: kunciTugas)
+                        } catch {
+                            penunggu.removeValue(forKey: kunciTugas)
+                            cont.resume(returning: .failure(error))
+                        }
                     }
                 }
-                parts.append(Part(index: n, fileId: hasil.fileId,
-                                  messageId: hasil.messageId, size: potong.size))
-                terkirim += potong.size
-                if potong.url != job.localURL { try? FileManager.default.removeItem(at: potong.url) }
+                // tanganiSelesai sudah mencatat bagian ini / kegagalannya.
+                if case .failure = hasil { return }
+                guard let j = indeksJob(jobId), !jobs[j].gagal else { return }
             }
-            // Terverifikasi: semua bagian punya file_id dari Telegram.
-            let tersimpan = StoredFile(name: job.name, size: job.size, folder: job.folder,
-                                       date: Date(), parts: parts, assetID: job.assetID)
-            files.insert(tersimpan, at: 0)
-            simpan()
-            jobs[i].progress = 1
-            jobs[i].status = "Terverifikasi di Telegram ✓"
-            jobs[i].selesai = true
+            selesaikanJob(jobId: jobId)
         } catch {
-            jobs[i].status = "Gagal: \(error.localizedDescription)"
-            jobs[i].gagal = true
+            if let i = indeksJob(jobId), !jobs[i].gagal {
+                jobs[i].status = "Gagal: \(error.localizedDescription)"
+                jobs[i].gagal = true
+                simpanAntrean()
+                kabariTransfer(judul: "Unggahan TeleAwan gagal",
+                               isi: "\(job.name): \(error.localizedDescription)")
+            }
         }
     }
 
-    private func pecah(url: URL, nama: String) throws -> [(url: URL, nama: String, size: Int64)] {
+    /// Semua bagian terverifikasi: catat ke daftar file + notifikasi.
+    private func selesaikanJob(jobId: UUID) {
+        guard let i = indeksJob(jobId), !jobs[i].selesai else { return }
+        let job = jobs[i]
+        let urut = job.partsSelesai.sorted { $0.index < $1.index }
+        guard !urut.isEmpty else { return }
+        if !files.contains(where: { $0.name == job.name && $0.date.timeIntervalSinceNow > -60 && $0.parts.count == urut.count }) {
+            files.insert(StoredFile(name: job.name, size: job.size, folder: job.folder,
+                                    date: Date(), parts: urut, assetID: job.assetID), at: 0)
+            simpan()
+        }
+        jobs[i].progress = 1
+        jobs[i].status = "Terverifikasi di Telegram ✓"
+        jobs[i].selesai = true
+        simpanAntrean()
+        try? FileManager.default.removeItem(at: job.localURL)
+        kabariTransfer(judul: "Unggahan TeleAwan selesai",
+                       isi: "\(job.name) (\(formatBytes(job.size))) sudah aman di Telegram.")
+    }
+
+    // MARK: Hasil transfer latar (termasuk saat aplikasi dibangunkan iOS)
+
+    private func tanganiProgres(kunciTugas: String, p: Double) {
+        let bagian = kunciTugas.split(separator: "|").map(String.init)
+        guard bagian.count == 3, let id = UUID(uuidString: bagian[1]),
+              let n = Int(bagian[2]) else { return }
+        if bagian[0] == "unggah", let i = indeksJob(id) {
+            let job = jobs[i]
+            let sudah = job.partsSelesai.reduce(Int64(0)) { $0 + $1.size }
+            let potongSize = min(ukuranPotongan, max(0, job.size - Int64(n) * ukuranPotongan))
+            jobs[i].progress = job.size > 0
+                ? min(1, (Double(sudah) + p * Double(potongSize)) / Double(job.size)) : p
+        } else if bagian[0] == "unduh", var u = unduhan[id] {
+            u.progres = (Double(u.bagianSelesai.count) + p) / Double(max(1, u.partsTotal))
+            unduhan[id] = u
+        }
+    }
+
+    private func tanganiSelesai(kunciTugas: String, hasil: Result<Data, Error>) {
+        let bagian = kunciTugas.split(separator: "|").map(String.init)
+        if bagian.count == 3, let id = UUID(uuidString: bagian[1]), let n = Int(bagian[2]) {
+            if bagian[0] == "unggah" { catatHasilUnggah(jobId: id, partIndex: n, hasil: hasil) }
+            if bagian[0] == "unduh" { catatHasilUnduh(fileId: id, partIndex: n, hasil: hasil) }
+        }
+        if let cont = penunggu.removeValue(forKey: kunciTugas) {
+            cont.resume(returning: hasil)
+        }
+    }
+
+    private func catatHasilUnggah(jobId: UUID, partIndex n: Int, hasil: Result<Data, Error>) {
+        guard let i = indeksJob(jobId) else { return }
+        switch hasil {
+        case .success(let data):
+            do {
+                let r = try Telegram(token: token).parseHasilUnggah(data)
+                if !jobs[i].partsSelesai.contains(where: { $0.index == n }) {
+                    let size = min(ukuranPotongan,
+                                   max(0, jobs[i].size - Int64(n) * ukuranPotongan))
+                    jobs[i].partsSelesai.append(Part(index: n, fileId: r.fileId,
+                                                     messageId: r.messageId, size: size))
+                }
+                try? FileManager.default.removeItem(
+                    at: FolderAplikasi.antrean.appendingPathComponent(
+                        "body-\(jobId.uuidString)-\(n).bin"))
+                simpanAntrean()
+                // Bila aplikasi dibangunkan iOS tanpa antrean berjalan,
+                // selesaikan/lanjutkan dari sini.
+                let totalBagian = Int(ceil(Double(max(1, jobs[i].size)) / Double(ukuranPotongan)))
+                if jobs[i].partsSelesai.count >= totalBagian {
+                    selesaikanJob(jobId: jobId)
+                } else if !sedangUnggah {
+                    Task { await jalankanAntrean() }
+                }
+            } catch {
+                tandaiJobGagal(i, error)
+            }
+        case .failure(let error):
+            // Dibatalkan karena force-quit: bukan gagal permanen,
+            // antrean lanjut otomatis saat aplikasi dibuka lagi.
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+                jobs[i].status = "Terhenti, lanjut saat aplikasi dibuka"
+                simpanAntrean()
+            } else {
+                tandaiJobGagal(i, error)
+            }
+        }
+    }
+
+    private func tandaiJobGagal(_ i: Int, _ error: Error) {
+        guard !jobs[i].gagal, !jobs[i].selesai else { return }
+        jobs[i].status = "Gagal: \(error.localizedDescription)"
+        jobs[i].gagal = true
+        simpanAntrean()
+        kabariTransfer(judul: "Unggahan TeleAwan gagal",
+                       isi: "\(jobs[i].name): \(error.localizedDescription)")
+    }
+
+    private func pecah(url: URL, nama: String, jobId: UUID) throws -> [(url: URL, nama: String, size: Int64)] {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         if size <= ukuranPotongan { return [(url, nama, size)] }
         var hasil: [(URL, String, Int64)] = []
@@ -344,7 +520,7 @@ final class Store: ObservableObject {
         while true {
             var sisa = ukuranPotongan
             let namaPotong = String(format: "%@.part%03d", nama, n + 1)
-            let tujuan = FileManager.default.temporaryDirectory.appendingPathComponent(namaPotong)
+            let tujuan = FolderAplikasi.antrean.appendingPathComponent("\(jobId.uuidString)-\(namaPotong)")
             FileManager.default.createFile(atPath: tujuan.path, contents: nil)
             let fh = try FileHandle(forWritingTo: tujuan)
             var tertulis: Int64 = 0
@@ -372,30 +548,130 @@ final class Store: ObservableObject {
             jobs[i].gagal = false
             jobs[i].progress = 0
             jobs[i].status = "Mengantre"
+            simpanAntrean()
         }
         await jalankanAntrean()
     }
 
     func bersihkanSelesai() {
         jobs.removeAll { $0.selesai }
+        simpanAntrean()
     }
 
-    // MARK: Unduh
+    // MARK: Unduh di latar
 
-    func unduh(_ file: StoredFile, onProgress: @escaping (Double) -> Void) async throws -> URL {
+    /// Mulai/lanjutkan unduhan latar satu file. Tetap berproses saat
+    /// aplikasi dilatarbelakangi/ditutup sistem; selesai ada notifikasi
+    /// dan berkas utuhnya tersimpan di folder unduhan aplikasi.
+    func mulaiUnduhLatar(_ file: StoredFile) {
+        if var u = unduhan[file.id], u.selesai { return }
+        if unduhan[file.id] == nil {
+            unduhan[file.id] = UnduhanJob(id: file.id, name: file.name,
+                                          partsTotal: max(1, file.parts.count))
+        } else {
+            unduhan[file.id]?.gagal = false
+            unduhan[file.id]?.status = "Mengunduh di latar"
+        }
+        simpanUnduhan()
+        Task { await jalankanUnduhan(file) }
+    }
+
+    private func lanjutkanUnduhan() async {
+        for u in unduhan.values where !u.selesai && !u.gagal {
+            if let file = files.first(where: { $0.id == u.id }) {
+                await jalankanUnduhan(file)
+            }
+        }
+    }
+
+    private func jalankanUnduhan(_ file: StoredFile) async {
+        guard siap else { return }
+        // Assertion latar singkat supaya sempat mengambil URL tiap
+        // bagian lalu menyerahkannya ke sesi latar iOS.
+        var assertion = UIBackgroundTaskIdentifier.invalid
+        assertion = UIApplication.shared.beginBackgroundTask(withName: "TeleAwanUnduh") {
+            UIApplication.shared.endBackgroundTask(assertion)
+        }
+        defer { UIApplication.shared.endBackgroundTask(assertion) }
         let tele = Telegram(token: token)
-        let tujuan = FileManager.default.temporaryDirectory.appendingPathComponent(file.name)
+        let aktif = await TransferLatar.bersama.kunciTugasAktif()
+        for part in file.parts.sorted(by: { $0.index < $1.index }) {
+            guard var u = unduhan[file.id], !u.bagianSelesai.contains(part.index) else { continue }
+            let kunciTugas = "unduh|\(file.id.uuidString)|\(part.index)"
+            if aktif.contains(kunciTugas) { continue }
+            do {
+                let url = try await tele.urlUnduhBagian(fileId: part.fileId)
+                u.status = "Mengunduh di latar (bagian \(part.index + 1)/\(file.parts.count))"
+                unduhan[file.id] = u
+                simpanUnduhan()
+                TransferLatar.bersama.unduh(url: url, kunciTugas: kunciTugas)
+            } catch {
+                u.gagal = true
+                u.status = "Gagal: \(error.localizedDescription)"
+                unduhan[file.id] = u
+                simpanUnduhan()
+                kabariTransfer(judul: "Unduhan TeleAwan gagal",
+                               isi: "\(file.name): \(error.localizedDescription)")
+                return
+            }
+        }
+    }
+
+    private func catatHasilUnduh(fileId: UUID, partIndex n: Int, hasil: Result<Data, Error>) {
+        guard var u = unduhan[fileId] else { return }
+        switch hasil {
+        case .success:
+            if !u.bagianSelesai.contains(n) { u.bagianSelesai.append(n) }
+            u.progres = Double(u.bagianSelesai.count) / Double(max(1, u.partsTotal))
+            unduhan[fileId] = u
+            simpanUnduhan()
+            if u.bagianSelesai.count >= u.partsTotal {
+                satukanUnduhan(fileId: fileId)
+            }
+        case .failure(let error):
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+                u.status = "Terhenti, lanjut saat aplikasi dibuka"
+            } else {
+                u.gagal = true
+                u.status = "Gagal: \(error.localizedDescription)"
+                kabariTransfer(judul: "Unduhan TeleAwan gagal",
+                               isi: "\(u.name): \(error.localizedDescription)")
+            }
+            unduhan[fileId] = u
+            simpanUnduhan()
+        }
+    }
+
+    private func satukanUnduhan(fileId: UUID) {
+        guard var u = unduhan[fileId], !u.selesai else { return }
+        let tujuan = FolderAplikasi.unduhan.appendingPathComponent(u.name)
         try? FileManager.default.removeItem(at: tujuan)
         FileManager.default.createFile(atPath: tujuan.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: tujuan)
-        defer { try? fh.close() }
-        let urut = file.parts.sorted { $0.index < $1.index }
-        for (n, part) in urut.enumerated() {
-            let data = try await tele.unduhBagian(fileId: part.fileId)
-            fh.write(data)
-            onProgress(Double(n + 1) / Double(max(1, urut.count)))
+        guard let fh = try? FileHandle(forWritingTo: tujuan) else { return }
+        for n in 0..<u.partsTotal {
+            let bagianURL = FolderAplikasi.unduhan
+                .appendingPathComponent("unduh_\(fileId.uuidString)_\(n).bin")
+            if let data = try? Data(contentsOf: bagianURL) {
+                fh.write(data)
+                try? FileManager.default.removeItem(at: bagianURL)
+            }
         }
-        return tujuan
+        try? fh.close()
+        u.selesai = true
+        u.progres = 1
+        u.status = "Selesai, tersimpan di TeleAwan ✓"
+        u.berkasHasil = u.name
+        unduhan[fileId] = u
+        simpanUnduhan()
+        kabariTransfer(judul: "Unduhan TeleAwan selesai",
+                       isi: "\(u.name) sudah tersimpan, buka TeleAwan untuk membagikan/menyimpannya.")
+    }
+
+    func urlHasilUnduhan(_ file: StoredFile) -> URL? {
+        guard let u = unduhan[file.id], u.selesai, let nama = u.berkasHasil else { return nil }
+        let url = FolderAplikasi.unduhan.appendingPathComponent(nama)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     // MARK: Hapus lokal (melegakan iPhone)
