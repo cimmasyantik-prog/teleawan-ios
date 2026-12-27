@@ -420,7 +420,7 @@ struct BerandaView: View {
     func antrekan(_ calon: [CalonUnggah]) {
         for c in calon {
             store.antre(url: c.url, nama: c.nama, folder: folderTujuan,
-                        assetID: c.assetID, hash: c.hash)
+                        assetID: c.assetID, hash: c.hash, pindahkan: true)
         }
         if !calon.isEmpty { Task { await store.jalankanAntrean() } }
     }

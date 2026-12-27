@@ -30,6 +30,9 @@ final class TransferLatar: NSObject, URLSessionDataDelegate, URLSessionDownloadD
             withIdentifier: "com.cimma.teleawan.transfer-latar")
         cfg.sessionSendsLaunchEvents = true
         cfg.isDiscretionary = false
+        // Ruang untuk unggahan bersamaan ke api.telegram.org.
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.waitsForConnectivity = true
         cfg.timeoutIntervalForResource = 7 * 24 * 3600
         return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }()

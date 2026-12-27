@@ -121,8 +121,33 @@ enum Keychain {
 
 enum TeleError: LocalizedError {
     case pesan(String)
+    /// Telegram membatasi laju (HTTP 429): tunggu sekian detik.
+    case batasTelegram(detik: Int)
     var errorDescription: String? {
-        switch self { case .pesan(let m): return m }
+        switch self {
+        case .pesan(let m): return m
+        case .batasTelegram(let d):
+            return "Telegram membatasi laju unggahan, menunggu \(d) detik"
+        }
+    }
+}
+
+/// Pembatas unggahan bersamaan: maksimal sekian permintaan
+/// sendDocument jalan sekaligus ke Telegram, selebihnya menunggu
+/// giliran. Empat bersamaan jauh lebih cepat daripada satu-satu
+/// untuk foto/video, tapi tidak membanjiri Bot API.
+actor PembatasUnggah {
+    private var aktif = 0
+    private let maks: Int
+    private var penunggu: [CheckedContinuation<Void, Never>] = []
+    init(maks: Int) { self.maks = maks }
+    func ambil() async {
+        if aktif < maks { aktif += 1; return }
+        await withCheckedContinuation { penunggu.append($0) }
+    }
+    func lepas() {
+        if penunggu.isEmpty { aktif = max(0, aktif - 1) }
+        else { penunggu.removeFirst().resume() }
     }
 }
 
@@ -155,6 +180,11 @@ struct Telegram {
             throw TeleError.pesan("Jawaban Telegram tidak terbaca")
         }
         if (obj["ok"] as? Bool) != true {
+            if (obj["error_code"] as? NSNumber)?.intValue == 429 {
+                let params = obj["parameters"] as? [String: Any]
+                let tunggu = (params?["retry_after"] as? NSNumber)?.intValue ?? 30
+                throw TeleError.batasTelegram(detik: tunggu)
+            }
             let desc = obj["description"] as? String ?? "gagal tanpa keterangan"
             throw TeleError.pesan("Telegram: \(desc)")
         }
@@ -191,7 +221,8 @@ struct Telegram {
     /// Bangun permintaan + badan multipart di berkas persisten, siap
     /// dikirim lewat sesi latar (TransferLatar).
     func buatPermintaanUnggah(chatId: String, fileURL: URL, namaTampil: String,
-                              caption: String, namaBody: String) throws -> (URLRequest, URL) {
+                              caption: String, namaBody: String,
+                              offset: Int64 = 0, panjang: Int64? = nil) throws -> (URLRequest, URL) {
         let boundary = "TeleAwan-\(UUID().uuidString)"
         var req = URLRequest(url: URL(string: "\(base)/sendDocument")!)
         req.httpMethod = "POST"
@@ -206,11 +237,17 @@ struct Telegram {
         tulis("--\(boundary)\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n\(caption)\r\n")
         tulis("--\(boundary)\r\nContent-Disposition: form-data; name=\"document\"; filename=\"\(namaTampil)\"\r\n")
         tulis("Content-Type: application/octet-stream\r\n\r\n")
+        // Baca langsung irisan berkas aslinya (offset/panjang bagian
+        // ini) ke badan multipart — tanpa berkas pecahan perantara,
+        // jadi file besar tidak disalin dua kali sebelum naik.
         let sumber = try FileHandle(forReadingFrom: fileURL)
-        while true {
-            let potong = sumber.readData(ofLength: 1 << 20)
+        if offset > 0 { try sumber.seek(toOffset: UInt64(offset)) }
+        var sisa = panjang ?? Int64.max
+        while sisa > 0 {
+            let potong = sumber.readData(ofLength: Int(min(Int64(1 << 20), sisa)))
             if potong.isEmpty { break }
             fh.write(potong)
+            sisa -= Int64(potong.count)
         }
         try? sumber.close()
         tulis("\r\n--\(boundary)--\r\n")
@@ -282,6 +319,17 @@ final class Store: ObservableObject {
     var monitorJaringan: MonitorJaringan?
     var sedangPindaiSinkron = false
     private var penunggu: [String: CheckedContinuation<Result<Data, Error>, Never>] = [:]
+    /// Unggahan bersamaan: 4 permintaan ke Telegram sekaligus
+    /// (dulu satu-satu, itu sebab sinkron terasa lama sekali).
+    static let maksUnggahBersamaan = 4
+    private let pembatasUnggah = PembatasUnggah(maks: maksUnggahBersamaan)
+    private var jobBerjalan: Set<UUID> = []
+    private var jobSudahDicobaPump: Set<UUID> = []
+    /// Jeda minimum antar-mulai unggahan, menjaga laju ke Telegram.
+    private var unggahBerikutnya = Date.distantPast
+    /// Progres tiap bagian yang sedang jalan, untuk persen gabungan
+    /// yang benar saat beberapa bagian unggah bersamaan.
+    private var progresBagian: [String: Double] = [:]
 
     /// Bot API: unggah maks 50 MB, unduh maks 20 MB. Potongan 19 MB supaya bisa diunduh balik.
     let ukuranPotongan: Int64 = 19_000_000
@@ -447,45 +495,71 @@ final class Store: ObservableObject {
 
     // MARK: Unggah
 
-    func antre(url: URL, nama: String, folder: String, assetID: String?, hash: String? = nil, sinkron: Bool = false) {
+    func antre(url: URL, nama: String, folder: String, assetID: String?, hash: String? = nil, sinkron: Bool = false, pindahkan: Bool = false) {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        // Salin ke folder antrean persisten: unggahan latar tetap jalan
+        // Ke folder antrean persisten: unggahan latar tetap jalan
         // walau aplikasi ditutup, berkas sementara tidak bisa diandalkan.
+        // Berkas sementara hasil ekspor/pilihan cukup DIPINDAH (instan,
+        // tanpa menyalin isi) — menyalin file besar itu lambat.
         let id = UUID()
         let relatif = "\(id.uuidString)-\(nama)"
         let tujuan = FolderAplikasi.antrean.appendingPathComponent(relatif)
         try? FileManager.default.removeItem(at: tujuan)
-        try? FileManager.default.copyItem(at: url, to: tujuan)
+        if !pindahkan || (try? FileManager.default.moveItem(at: url, to: tujuan)) == nil {
+            try? FileManager.default.copyItem(at: url, to: tujuan)
+        }
         jobs.append(UploadJob(id: id, name: nama, size: size,
                               folder: Self.folderSesuaiJenis(nama: nama, folderPilihan: folder),
                               berkasRelatif: relatif, assetID: assetID, hash: hash,
                               sinkron: sinkron ? true : nil))
         simpanAntrean()
-        // Thumbnail galeri dibuat sekarang selagi berkasnya ada lokal.
-        if let gambar = Thumbnail.buat(dariBerkas: tujuan, nama: nama) {
-            Thumbnail.simpan(gambar, untuk: id)
+        // Thumbnail dibuat di latar, tidak menahan antrean/ekspor
+        // berikutnya (dekode foto/video besar itu berat).
+        Task.detached(priority: .utility) {
+            if let gambar = Thumbnail.buat(dariBerkas: tujuan, nama: nama) {
+                Thumbnail.simpan(gambar, untuk: id)
+            }
         }
     }
 
+    /// Mesin antrean: sampai 6 pekerjaan disiapkan sekaligus dan
+    /// 4 permintaan unggah benar-benar jalan bersamaan ke Telegram
+    /// (dijaga PembatasUnggah, termasuk bagian-bagian file besar).
+    /// Dulu satu pekerjaan selesai dulu baru berikutnya mulai —
+    /// itu sebab sinkron ratusan foto terasa lama sekali.
     func jalankanAntrean() async {
         guard siap, !sedangUnggah else { return }
         sedangUnggah = true
-        defer { sedangUnggah = false }
+        defer {
+            sedangUnggah = false
+            jobSudahDicobaPump.removeAll()
+        }
         let tele = Telegram(token: token)
-        // Ulangi sampai tidak ada yang menunggu: pekerjaan yang baru
-        // dicoba lagi otomatis selagi antrean jalan ikut terproses.
         while true {
-            let menunggu = jobs.filter {
+            // Isi slot kosong dengan pekerjaan menunggu berikutnya.
+            while jobBerjalan.count < 6 {
+                guard let job = jobs.first(where: {
+                    !$0.selesai && !$0.gagal
+                        && !jobBerjalan.contains($0.id)
+                        && !jobSudahDicobaPump.contains($0.id)
+                        && !($0.sinkron == true && !bolehSinkronSekarang)
+                }) else { break }
+                jobBerjalan.insert(job.id)
+                jobSudahDicobaPump.insert(job.id)
+                Task { @MainActor in
+                    await self.unggahSatu(jobId: job.id, tele: tele)
+                    self.jobBerjalan.remove(job.id)
+                }
+            }
+            let adaMenunggu = jobs.contains {
                 !$0.selesai && !$0.gagal
+                    && !jobSudahDicobaPump.contains($0.id)
                     && !($0.sinkron == true && !bolehSinkronSekarang)
             }
-            guard let job = menunggu.first else { break }
-            await unggahSatu(jobId: job.id, tele: tele)
-            // unggahSatu yang gagal menandai job-nya gagal, jadi
-            // putaran ini selalu maju dan tidak berputar selamanya.
-            if let i = indeksJob(job.id), !jobs[i].selesai, !jobs[i].gagal {
-                break
-            }
+            if jobBerjalan.isEmpty && !adaMenunggu { break }
+            // Pekerjaan baru yang diantrekan selagi mesin jalan
+            // (ekspor sinkron berikutnya) langsung ikut diisi.
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -494,42 +568,96 @@ final class Store: ObservableObject {
     private func unggahSatu(jobId: UUID, tele: Telegram) async {
         guard let i0 = indeksJob(jobId) else { return }
         let job = jobs[i0]
-        do {
-            jobs[i0].status = "Menyiapkan"
+        let totalBagian = max(1, Int(ceil(Double(max(1, job.size)) / Double(ukuranPotongan))))
+        let belum = (0..<totalBagian).filter { n in
+            !job.partsSelesai.contains(where: { $0.index == n })
+        }
+        if belum.isEmpty { selesaikanJob(jobId: jobId); return }
+        if let i = indeksJob(jobId) {
+            jobs[i].status = totalBagian > 1
+                ? "Mengunggah \(Self.maksUnggahBersamaan) bagian bersamaan (\(job.partsSelesai.count)/\(totalBagian) terverifikasi)"
+                : "Mengunggah di latar"
             simpanAntrean()
-            let potongan = try pecah(url: job.localURL, nama: job.name, jobId: job.id)
-            let aktif = await TransferLatar.bersama.kunciTugasAktif()
-            for (n, potong) in potongan.enumerated() {
-                guard let i = indeksJob(jobId) else { return }
-                if jobs[i].partsSelesai.contains(where: { $0.index == n }) { continue }
-                let label = potongan.count > 1 ? " (bagian \(n + 1)/\(potongan.count))" : ""
-                jobs[i].status = "Mengunggah di latar\(label)"
-                simpanAntrean()
-                let kunciTugas = "unggah|\(job.id.uuidString)|\(n)"
-                let hasil: Result<Data, Error> = await withCheckedContinuation { cont in
-                    penunggu[kunciTugas] = cont
-                    if !aktif.contains(kunciTugas) {
-                        do {
-                            let caption = "📁 \(job.folder)\n\(job.name)\(label)\nTeleAwan"
-                            let (req, bodyURL) = try tele.buatPermintaanUnggah(
-                                chatId: chatId, fileURL: potong.url, namaTampil: potong.nama,
-                                caption: caption,
-                                namaBody: "body-\(job.id.uuidString)-\(n).bin")
-                            TransferLatar.bersama.unggah(request: req, bodyURL: bodyURL,
-                                                         kunciTugas: kunciTugas)
-                        } catch {
-                            penunggu.removeValue(forKey: kunciTugas)
-                            cont.resume(returning: .failure(error))
+        }
+        let aktif = await TransferLatar.bersama.kunciTugasAktif()
+        // Bagian-bagian file besar juga jalan bersamaan; pembatas
+        // global menjaga total permintaan ke Telegram tetap 4.
+        await withTaskGroup(of: Void.self) { group in
+            for n in belum {
+                group.addTask { @MainActor in
+                    await self.unggahBagian(jobId: jobId, bagian: n,
+                                            totalBagian: totalBagian,
+                                            tele: tele, aktif: aktif)
+                }
+            }
+        }
+        guard let i = indeksJob(jobId), !jobs[i].gagal else { return }
+        if jobs[i].partsSelesai.count >= totalBagian {
+            selesaikanJob(jobId: jobId)
+        }
+    }
+
+    /// Satu bagian (maks 19 MB) ke Telegram, menunggu giliran
+    /// pembatas bersamaan dan jeda laju antar-mulai.
+    private func unggahBagian(jobId: UUID, bagian n: Int, totalBagian: Int,
+                              tele: Telegram, aktif: Set<String>) async {
+        guard let i0 = indeksJob(jobId), !jobs[i0].gagal, !jobs[i0].selesai,
+              !jobs[i0].partsSelesai.contains(where: { $0.index == n }) else { return }
+        let job = jobs[i0]
+        await pembatasUnggah.ambil()
+        // Jeda laju: mulai unggahan baru paling cepat tiap 0,3 detik.
+        let mulai = max(Date(), unggahBerikutnya)
+        unggahBerikutnya = mulai.addingTimeInterval(0.3)
+        let jeda = mulai.timeIntervalSinceNow
+        if jeda > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(jeda * 1_000_000_000))
+        }
+        guard let i = indeksJob(jobId), !jobs[i].gagal else {
+            await pembatasUnggah.lepas()
+            return
+        }
+        let label = totalBagian > 1 ? " (bagian \(n + 1)/\(totalBagian))" : ""
+        let kunciTugas = "unggah|\(job.id.uuidString)|\(n)"
+        let offset = Int64(n) * ukuranPotongan
+        let panjang = min(ukuranPotongan, max(0, job.size - offset))
+        let chat = chatId
+        let namaPotong = totalBagian > 1
+            ? String(format: "%@.part%03d", job.name, n + 1) : job.name
+        let hasil: Result<Data, Error> = await withCheckedContinuation { cont in
+            penunggu[kunciTugas] = cont
+            if aktif.contains(kunciTugas) { return }
+            // Badan multipart dibangun di latar (menyalin irisan file),
+            // tidak memblokir layar/antrean lain.
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let caption = "📁 \(job.folder)
+\(job.name)\(label)
+TeleAwan"
+                    let (req, bodyURL) = try tele.buatPermintaanUnggah(
+                        chatId: chat, fileURL: job.localURL,
+                        namaTampil: namaPotong, caption: caption,
+                        namaBody: "body-\(job.id.uuidString)-\(n).bin",
+                        offset: offset, panjang: panjang)
+                    TransferLatar.bersama.unggah(request: req, bodyURL: bodyURL,
+                                                 kunciTugas: kunciTugas)
+                } catch {
+                    await MainActor.run {
+                        if let c = self.penunggu.removeValue(forKey: kunciTugas) {
+                            c.resume(returning: .failure(error))
                         }
                     }
                 }
-                // tanganiSelesai sudah mencatat bagian ini / kegagalannya.
-                if case .failure = hasil { return }
-                guard let j = indeksJob(jobId), !jobs[j].gagal else { return }
             }
-            selesaikanJob(jobId: jobId)
-        } catch {
-            if let i = indeksJob(jobId) { tandaiJobGagal(i, error) }
+        }
+        await pembatasUnggah.lepas()
+        // Kegagalan jaringan sudah dicatat tanganiSelesai sebelum
+        // penunggu dibangunkan. Kegagalan menyiapkan badan unggahan
+        // belum tercatat di mana pun — catat di sini supaya job-nya
+        // merah dan dicoba lagi otomatis, bukan macet diam-diam.
+        if case .failure = hasil, let i = indeksJob(jobId),
+           !jobs[i].gagal, !jobs[i].selesai,
+           !jobs[i].partsSelesai.contains(where: { $0.index == n }) {
+            catatHasilUnggah(jobId: jobId, partIndex: n, hasil: hasil)
         }
     }
 
@@ -566,11 +694,19 @@ final class Store: ObservableObject {
         guard bagian.count == 3, let id = UUID(uuidString: bagian[1]),
               let n = Int(bagian[2]) else { return }
         if bagian[0] == "unggah", let i = indeksJob(id) {
+            progresBagian[kunciTugas] = p
             let job = jobs[i]
             let sudah = job.partsSelesai.reduce(Int64(0)) { $0 + $1.size }
-            let potongSize = min(ukuranPotongan, max(0, job.size - Int64(n) * ukuranPotongan))
+            var berjalan: Double = 0
+            for (k, v) in progresBagian where k.hasPrefix("unggah|\(id.uuidString)|") {
+                if let m = Int(k.split(separator: "|").last ?? ""),
+                   !job.partsSelesai.contains(where: { $0.index == m }) {
+                    berjalan += v * Double(min(ukuranPotongan,
+                        max(0, job.size - Int64(m) * ukuranPotongan)))
+                }
+            }
             jobs[i].progress = job.size > 0
-                ? min(1, (Double(sudah) + p * Double(potongSize)) / Double(job.size)) : p
+                ? min(1, (Double(sudah) + berjalan) / Double(job.size)) : p
         } else if bagian[0] == "unduh", var u = unduhan[id] {
             u.progres = (Double(u.bagianSelesai.count) + p) / Double(max(1, u.partsTotal))
             unduhan[id] = u
@@ -589,6 +725,7 @@ final class Store: ObservableObject {
     }
 
     private func catatHasilUnggah(jobId: UUID, partIndex n: Int, hasil: Result<Data, Error>) {
+        progresBagian.removeValue(forKey: "unggah|\(jobId.uuidString)|\(n)")
         guard let i = indeksJob(jobId) else { return }
         switch hasil {
         case .success(let data):
@@ -633,6 +770,19 @@ final class Store: ObservableObject {
 
     private func tandaiJobGagal(_ i: Int, _ error: Error) {
         guard !jobs[i].gagal, !jobs[i].selesai else { return }
+        if case TeleError.batasTelegram(let detik) = error {
+            // Batas laju Telegram: berhenti memulai unggahan baru
+            // selama retry_after, lalu coba lagi otomatis. Bukan
+            // kegagalan file, jadi tidak menghabiskan jatah percobaan.
+            unggahBerikutnya = max(unggahBerikutnya,
+                                   Date().addingTimeInterval(Double(detik)))
+            jobs[i].gagal = true
+            jobs[i].status = "Menunggu batas laju Telegram \(detik) detik, "
+                + "lalu lanjut otomatis"
+            simpanAntrean()
+            jadwalCobaLagiOtomatis(jobId: jobs[i].id, jedaDetik: detik + 2)
+            return
+        }
         let percobaan = (jobs[i].percobaan ?? 0) + 1
         jobs[i].percobaan = percobaan
         jobs[i].gagal = true
@@ -664,39 +814,6 @@ final class Store: ObservableObject {
         }
     }
 
-    private func pecah(url: URL, nama: String, jobId: UUID) throws -> [(url: URL, nama: String, size: Int64)] {
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        if size <= ukuranPotongan { return [(url, nama, size)] }
-        var hasil: [(URL, String, Int64)] = []
-        let sumber = try FileHandle(forReadingFrom: url)
-        defer { try? sumber.close() }
-        var n = 0
-        while true {
-            var sisa = ukuranPotongan
-            let namaPotong = String(format: "%@.part%03d", nama, n + 1)
-            let tujuan = FolderAplikasi.antrean.appendingPathComponent("\(jobId.uuidString)-\(namaPotong)")
-            FileManager.default.createFile(atPath: tujuan.path, contents: nil)
-            let fh = try FileHandle(forWritingTo: tujuan)
-            var tertulis: Int64 = 0
-            while sisa > 0 {
-                let data = sumber.readData(ofLength: Int(min(Int64(1 << 20), sisa)))
-                if data.isEmpty { break }
-                fh.write(data)
-                tertulis += Int64(data.count)
-                sisa -= Int64(data.count)
-            }
-            try? fh.close()
-            if tertulis == 0 {
-                try? FileManager.default.removeItem(at: tujuan)
-                break
-            }
-            hasil.append((tujuan, namaPotong, tertulis))
-            n += 1
-            if tertulis < ukuranPotongan { break }
-        }
-        return hasil
-    }
-
     func cobaLagi(jobId: UUID) async {
         if let i = jobs.firstIndex(where: { $0.id == jobId }) {
             // Ketukan manual Bos sesudah batas otomatis habis memberi
@@ -706,6 +823,7 @@ final class Store: ObservableObject {
             }
             jobs[i].gagal = false
             jobs[i].status = "Mengantre"
+            jobSudahDicobaPump.remove(jobId)
             simpanAntrean()
         }
         await jalankanAntrean()

@@ -17,8 +17,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: id
         CFBundleDisplayName: TeleAwan
-        CFBundleShortVersionString: "1.4.2"
-        CFBundleVersion: "10"
+        CFBundleShortVersionString: "1.4.3"
+        CFBundleVersion: "11"
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconName: AppIcon
@@ -63,8 +63,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cimma.teleawan
-        MARKETING_VERSION: "1.4.2"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "1.4.3"
+        CURRENT_PROJECT_VERSION: "11"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

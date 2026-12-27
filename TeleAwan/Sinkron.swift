@@ -114,7 +114,7 @@ extension Store {
         } else if sinkronWifiSaja && !diWifi {
             statusSinkron = "Auto sync menunggu Wi-Fi (pilihan Wi-Fi saja menyala). Begitu tersambung Wi-Fi langsung jalan sendiri."
         } else if menungguSinkron > 0 {
-            statusSinkron = "Auto sync jalan: \(menungguSinkron) foto/video menunggu naik ke Telegram."
+            statusSinkron = "Auto sync jalan \(Store.maksUnggahBersamaan) bersamaan: \(menungguSinkron) foto/video menunggu naik ke Telegram."
         } else {
             statusSinkron = "Auto sync menyala dan semua tersinkron ✓ Foto/video baru langsung naik sendiri."
         }
@@ -163,18 +163,19 @@ extension Store {
         }
     }
 
-    /// Pindai Foto iPhone, antrekan yang belum tersinkron (per
-    /// kelompok 10 supaya salinan sementara tidak menumpuk), unggah,
-    /// lalu lanjut kelompok berikutnya sampai habis. Dipanggil
-    /// otomatis oleh pengamat Foto, jaringan Wi-Fi, aplikasi dibuka,
-    /// dan penyegaran latar — Bos tidak perlu mengetuk apa pun.
+    /// Pindai Foto iPhone sekali, lalu ekspor + unggah berkelompok
+    /// sampai habis. Ekspor 4 aset bersamaan dan unggahan 4
+    /// bersamaan berjalan tumpang tindih (pipeline), jadi tidak ada
+    /// lagi menunggu satu file selesai baru file berikutnya mulai.
+    /// Daftar calon diambil SEKALI di awal — dulu seluruh pustaka
+    /// Foto dipindai ulang tiap kelompok 10, makin banyak foto
+    /// makin lambat. Dipanggil otomatis oleh pengamat Foto,
+    /// jaringan Wi-Fi, aplikasi dibuka, dan penyegaran latar.
     func pindaiSinkron() async {
         guard sinkronAktif, !sedangPindaiSinkron else { return }
         guard !sinkronJeda else { perbaruiStatusSinkron(); return }
         guard siap else { perbaruiStatusSinkron(); return }
         if sinkronWifiSaja && !diWifi {
-            // Hitung yang menunggu supaya statusnya jujur, tapi jangan
-            // unggah lewat data seluler.
             menungguSinkron = calonSinkron().count
             perbaruiStatusSinkron()
             return
@@ -189,22 +190,59 @@ extension Store {
             sedangPindaiSinkron = false
             perbaruiStatusSinkron()
         }
-        while bolehSinkronSekarang {
-            let calon = calonSinkron()
-            menungguSinkron = calon.count
-            perbaruiStatusSinkron()
-            if calon.isEmpty { break }
-            var terantre = 0
-            for aset in calon.prefix(10) {
-                if await antrekanAsetSinkron(aset) { terantre += 1 }
-                tandaiSudahDiproses(aset.localIdentifier)
+        let semuaCalon = calonSinkron()
+        menungguSinkron = semuaCalon.count
+        perbaruiStatusSinkron()
+        var indeks = 0
+        while bolehSinkronSekarang && indeks < semuaCalon.count {
+            let kelompok = Array(semuaCalon[indeks..<min(indeks + 20, semuaCalon.count)])
+            indeks += kelompok.count
+            // Ekspor kelompok ini 4 bersamaan; tiap aset yang siap
+            // langsung diantrekan dan mesin unggah dinyalakan, jadi
+            // unggahan mulai selagi ekspor sisanya masih jalan.
+            var sudahDiproses: [String] = []
+            await withTaskGroup(of: (String, Int).self) { group in
+                var aktif = 0
+                var berikut = 0
+                while berikut < kelompok.count || aktif > 0 {
+                    while aktif < 4 && berikut < kelompok.count {
+                        let aset = kelompok[berikut]
+                        berikut += 1
+                        aktif += 1
+                        group.addTask { @MainActor in
+                            let hasil = await self.antrekanAsetSinkron(aset)
+                            if hasil > 0 {
+                                Task { @MainActor in await self.jalankanAntrean() }
+                            }
+                            return (aset.localIdentifier, hasil)
+                        }
+                    }
+                    if let (id, hasil) = await group.next() {
+                        aktif -= 1
+                        // 1 = terantre, 0 = duplikat (selesai diproses),
+                        // -1 = ekspor gagal, dicoba lagi pindai berikut.
+                        if hasil >= 0 { sudahDiproses.append(id) }
+                    }
+                }
             }
-            menungguSinkron = max(0, calon.count - terantre)
-            if terantre == 0 { break }
-            await jalankanAntrean()
+            tandaiSudahDiproses(sudahDiproses)
+            menungguSinkron = max(0, semuaCalon.count - indeks)
+                + jobs.filter { $0.sinkron == true && !$0.selesai && !$0.gagal }.count
+            perbaruiStatusSinkron()
+            // Tekanan balik: jangan ekspor terus sampai salinan
+            // sementara menumpuk memenuhi iPhone. Tunggu antrean
+            // unggah menyusut, unggahannya tetap jalan 4 bersamaan.
+            while bolehSinkronSekarang
+                    && jobs.filter({ $0.sinkron == true && !$0.selesai && !$0.gagal }).count > 24 {
+                Task { @MainActor in await self.jalankanAntrean() }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
-        menungguSinkron = calonSinkron().count
-        if menungguSinkron == 0 {
+        await jalankanAntrean()
+        menungguSinkron = jobs.filter {
+            $0.sinkron == true && !$0.selesai && !$0.gagal
+        }.count
+        if menungguSinkron == 0 && indeks >= semuaCalon.count {
             terakhirSinkron = Date()
             UserDefaults.standard.set(terakhirSinkron!.timeIntervalSince1970,
                                       forKey: "ta.sinkron.terakhir")
@@ -241,26 +279,28 @@ extension Store {
         return calon
     }
 
-    private func tandaiSudahDiproses(_ assetID: String) {
+    /// Tandai sekelompok aset sekaligus, satu kali tulis — dulu
+    /// daftarnya ditulis ulang tiap satu aset.
+    private func tandaiSudahDiproses(_ assetIDs: [String]) {
+        guard !assetIDs.isEmpty else { return }
         var sudah = UserDefaults.standard.stringArray(forKey: "ta.sinkron.sudah") ?? []
-        if !sudah.contains(assetID) {
-            sudah.append(assetID)
-            // Jaga daftarnya tidak membengkak tanpa batas.
-            if sudah.count > 20000 { sudah = Array(sudah.suffix(10000)) }
-            UserDefaults.standard.set(sudah, forKey: "ta.sinkron.sudah")
-        }
+        let dikenal = Set(sudah)
+        sudah.append(contentsOf: assetIDs.filter { !dikenal.contains($0) })
+        if sudah.count > 20000 { sudah = Array(sudah.suffix(10000)) }
+        UserDefaults.standard.set(sudah, forKey: "ta.sinkron.sudah")
     }
 
     /// Ekspor satu aset Foto lalu masukkan antrean unggah sinkron.
     /// Duplikat isi yang sudah ada di Telegram dilewati otomatis.
-    private func antrekanAsetSinkron(_ aset: PHAsset) async -> Bool {
+    /// Hasil: 1 terantre, 0 duplikat, -1 ekspor gagal (coba lagi).
+    private func antrekanAsetSinkron(_ aset: PHAsset) async -> Int {
         let sumberDaya = PHAssetResource.assetResources(for: aset)
         let sumber = sumberDaya.first(where: {
             $0.type == .video || $0.type == .fullSizeVideo
         }) ?? sumberDaya.first(where: {
             $0.type == .photo || $0.type == .fullSizePhoto
         }) ?? sumberDaya.first
-        guard let sumber else { return false }
+        guard let sumber else { return -1 }
         let nama = sumber.originalFilename
         let tujuan = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + "-" + nama)
@@ -270,20 +310,25 @@ extension Store {
             try await PHAssetResourceManager.default()
                 .writeData(for: sumber, toFile: tujuan, options: opsi)
         } catch {
-            return false
+            return -1
         }
         defer { try? FileManager.default.removeItem(at: tujuan) }
-        let hash = hashBerkas(tujuan)
+        // Hash di latar: membaca seluruh isi video besar tidak boleh
+        // memblokir ekspor/unggahan lain yang sedang bersamaan.
+        let hash = await Task.detached(priority: .userInitiated) {
+            hashBerkas(tujuan)
+        }.value
         if cariDuplikat(nama: nama,
                         size: (try? FileManager.default
                             .attributesOfItem(atPath: tujuan.path)[.size]
                             as? NSNumber)?.int64Value ?? 0,
                         hash: hash) != nil {
-            return false // sudah ada di Telegram, tidak diunggah ulang
+            return 0 // sudah ada di Telegram, tidak diunggah ulang
         }
         antre(url: tujuan, nama: nama,
               folder: aset.mediaType == .video ? "Video" : "Foto",
-              assetID: aset.localIdentifier, hash: hash, sinkron: true)
-        return true
+              assetID: aset.localIdentifier, hash: hash, sinkron: true,
+              pindahkan: true)
+        return 1
     }
 }
