@@ -630,9 +630,7 @@ final class Store: ObservableObject {
             // tidak memblokir layar/antrean lain.
             Task.detached(priority: .userInitiated) {
                 do {
-                    let caption = "📁 \(job.folder)
-\(job.name)\(label)
-TeleAwan"
+                    let caption = "📁 \(job.folder)\n\(job.name)\(label)\nTeleAwan"
                     let (req, bodyURL) = try tele.buatPermintaanUnggah(
                         chatId: chat, fileURL: job.localURL,
                         namaTampil: namaPotong, caption: caption,
